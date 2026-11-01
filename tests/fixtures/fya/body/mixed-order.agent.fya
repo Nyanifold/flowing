@@ -1,0 +1,9 @@
+---
+# Mixed-order system prompt
+
+$description:
+Agent with body, a named block, and a script
+---
+$script:
+def helper():
+    return "mixed-order"

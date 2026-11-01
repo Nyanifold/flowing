@@ -43,3 +43,10 @@ def test_agent_hash_includes_body():
     trailing = parse_fya("---\nfirst\n\n")
     assert _fya_hash(first) != _fya_hash(second)
     assert _fya_hash(first) == _fya_hash(trailing)
+
+
+def test_real_mixed_order_agent_compiles(fixtures_dir):
+    path = fixtures_dir / "fya" / "body" / "mixed-order.agent.fya"
+    cls = compile_fya_class(path, project_root=fixtures_dir)
+    assert cls.system_prompt.source == "# Mixed-order system prompt"
+    assert cls.description.source == "Agent with body, a named block, and a script"
