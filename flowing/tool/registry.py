@@ -22,6 +22,7 @@ from flowing.errors import (
     ToolNotFoundError,
 )
 from flowing.params import expand_args_schema, schema_to_model
+from flowing.parser import FieldSpec, assemble_fields, load_fya_yaml, split_fya
 from flowing.paths import (
     GLOB_META,
     classify_ref,
@@ -57,17 +58,6 @@ def _dir_candidates(name: str) -> list[str]:
             "TOOL.py", "tool.py", f"{snake}.py"]
 
 
-_TOOL_FYA_RESERVED = frozenset({
-    "type", "name", "description", "args", "output", "callable", "command",
-    "shell", "url", "method", "headers", "auth", "query", "body",
-    "expected_status", "timeout", "env", "tools", "overrides", "background",
-})
-"""TOOL.fya 保留字段集——其余字段原样落为 tool 实例的普通属性（如
-``requires_approval``，见 `Tool` 行为要点“实例属性开放”；框架不解析、
-不据此做任何自动行为）。``background`` 仅 script 型合法；cli / request /
-mcp 声明 → ``FormatError`` （见 `_tool_from_fya`）。内部 API。"""
-
-
 def _tool_glob_accept(path: Path) -> bool:
     """``tools:`` 字段 glob 命中的过滤（``glob_accept`` 回调）。内部 API。
 
@@ -92,6 +82,119 @@ def _tool_glob_accept(path: Path) -> bool:
     return path.suffix in (".fya", ".py")
 
 
+def _store_tool_field(attribute):
+    """生成把声明值落到 ToolBuilder 指定属性的字段 handler。"""
+    def apply(target, value):
+        setattr(target, attribute, value)
+    return apply
+
+
+def _apply_tool_args(target, value):
+    target.params = ({} if target.tool_type == "mcp"
+                     else expand_args_schema(value or {}))
+
+
+_TOOL_FIELD_SPECS = {
+    "name": FieldSpec(),
+    "type": FieldSpec(),
+    "description": FieldSpec(_store_tool_field("description")),
+    "output": FieldSpec(_store_tool_field("output_schema")),
+    "args": FieldSpec(_apply_tool_args),
+    "callable": FieldSpec(),
+    "command": FieldSpec(),
+    "shell": FieldSpec(),
+    "url": FieldSpec(),
+    "method": FieldSpec(),
+    "headers": FieldSpec(),
+    "auth": FieldSpec(),
+    "query": FieldSpec(),
+    "body": FieldSpec(),
+    "expected_status": FieldSpec(),
+    "timeout": FieldSpec(),
+    "env": FieldSpec(),
+    "tools": FieldSpec(),
+    "overrides": FieldSpec(),
+    "background": FieldSpec(),
+}
+"""Tool 保留字段的声明式分派表；类型特有构造留在后端。"""
+
+
+class _ToolBuilder:
+    """Tool 装配后端：字段归一、类型构造与实例属性合成。"""
+
+    def __init__(self, path: Path, identity: str,
+                 project_root: "Path | None") -> None:
+        self.path = path
+        self.source = str(path)
+        self.identity = identity
+        self.project_root = project_root
+        self.fields: dict[str, Any] = {}
+        self.tool_type = None
+        self.description = None
+        self.output_schema = None
+        self.params: dict[str, Any] = {}
+        self.extra: dict[str, Any] = {}
+
+    def apply_extra(self, name, value):
+        self.extra[name] = value
+
+    def prepare(self):
+        raw = split_fya(self.path.read_text(encoding="utf-8"))
+        if raw.blocks or raw.script is not None:
+            raise FormatError(f"{self.path} contains blocks unsupported by Tool definitions")
+        self.fields = load_fya_yaml(raw.yaml_text)
+        self.tool_type = self.fields.get("type")
+        if self.tool_type not in ("script", "cli", "request", "mcp"):
+            raise FormatError(
+                f"type of {self.path} is missing or invalid: {self.tool_type!r} "
+                "(must be script / cli / request / mcp)")
+
+    def finish(self) -> Tool:
+        fields = self.fields
+        definition = ToolDefinition(
+            name=self.identity, description=self.description or "",
+            params_schema=self.params, output_schema=self.output_schema)
+        if self.tool_type == "script":
+            tool = _script_tool_from_fya(
+                self.path, self.identity, fields, self.params,
+                project_root=self.project_root)
+        elif self.tool_type == "cli":
+            command = fields.get("command")
+            if command is None:
+                raise FormatError(f"cli tool at {self.path} is missing the command field")
+            tool = CliTool(definition=definition, command=command,
+                           shell=fields.get("shell", "sh"))
+        elif self.tool_type == "request":
+            url = fields.get("url")
+            if url is None:
+                raise FormatError(f"request tool at {self.path} is missing the url field")
+            tool = RequestTool(
+                definition=definition, url=url,
+                method=fields.get("method", "POST"), headers=fields.get("headers"),
+                auth=fields.get("auth"), query=fields.get("query"),
+                body=fields.get("body"),
+                expected_status=fields.get("expected_status"),
+                timeout=fields.get("timeout", 30.0))
+        else:
+            tool = McpTool(
+                definition=definition, command=fields.get("command"),
+                args=fields.get("args"), env=fields.get("env"),
+                url=fields.get("url"), headers=fields.get("headers"),
+                tools=fields.get("tools"), overrides=fields.get("overrides"))
+        for key, value in self.extra.items():
+            setattr(tool, key, value)
+        if "background" in fields:
+            if self.tool_type == "script":
+                if not isinstance(fields["background"], bool):
+                    raise FormatError(f"background of {self.path} must be a boolean")
+                tool.background = fields["background"]
+            else:
+                raise FormatError(
+                    f"the background field of {self.path} is only supported for script tools "
+                    f"(current type: {self.tool_type})")
+        return tool
+
+
 def _tool_from_fya(path: Path, identity: str, *,
                    project_root: "Path | None" = None) -> Tool:
     """``.fya`` 命中的实例化分派：按 ``type:`` 构造四型工具实例。内部 API。
@@ -106,66 +209,13 @@ def _tool_from_fya(path: Path, identity: str, *,
     - ``output:`` → ``ToolDefinition.output_schema``；
     - ``type`` 缺失或非法 → ``FormatError``；各类型必填字段缺失 →
       ``FormatError`` （``cli`` 缺 ``args`` / ``request`` 缺 ``args`` 由
-      构造器的 ``MissingSchemaError`` 承载）。
+      构造器的 ``MissingSchemaError`` 承载）；
+    - 具名块与 ``$script`` 不属于 Tool 声明格式。
     """
-    from flowing.parser import load_fya_yaml   # 模块头依赖图保持单向（parser 不 import tool）
-
-    fields = load_fya_yaml(path.read_text(encoding="utf-8"))
-    tool_type = fields.get("type")
-    if tool_type not in ("script", "cli", "request", "mcp"):
-        raise FormatError(
-            f"type of {path} is missing or invalid: {tool_type!r} (must be script / cli / request / mcp)")
-    explicit_name = fields.get("name")
-    if explicit_name is not None and explicit_name != identity:
-        raise NameMismatchError(explicit_name, identity, str(path))
-    description = fields.get("description")
-    output_schema = fields.get("output")
-    params = ({} if tool_type == "mcp"   # mcp 的 args 是命令参数，非参数 schema
-              else expand_args_schema(fields.get("args") or {}))
-    definition = ToolDefinition(
-        name=identity, description=description or "",
-        params_schema=params, output_schema=output_schema)
-    if tool_type == "script":
-        tool = _script_tool_from_fya(path, identity, fields, params,
-                                     project_root=project_root)
-    elif tool_type == "cli":
-        command = fields.get("command")
-        if command is None:
-            raise FormatError(f"cli tool at {path} is missing the command field")
-        tool = CliTool(definition=definition, command=command,
-                       shell=fields.get("shell", "sh"))
-    elif tool_type == "request":
-        url = fields.get("url")
-        if url is None:
-            raise FormatError(f"request tool at {path} is missing the url field")
-        tool = RequestTool(
-            definition=definition, url=url,
-            method=fields.get("method", "POST"), headers=fields.get("headers"),
-            auth=fields.get("auth"), query=fields.get("query"),
-            body=fields.get("body"),
-            expected_status=fields.get("expected_status"),
-            timeout=fields.get("timeout", 30.0))
-    else:  # mcp
-        tool = McpTool(
-            definition=definition, command=fields.get("command"),
-            args=fields.get("args"), env=fields.get("env"),
-            url=fields.get("url"), headers=fields.get("headers"),
-            tools=fields.get("tools"), overrides=fields.get("overrides"))
-    # 非保留字段原样落为实例普通属性（框架不解析、不做任何自动行为）
-    for key, value in fields.items():
-        if key not in _TOOL_FYA_RESERVED:
-            setattr(tool, key, value)
-    # background 仅 script 型合法——script 显式落属性（值须布尔），
-    # 其他型声明 → FormatError（解析期 fail fast，不静默忽略）
-    if "background" in fields:
-        if tool_type == "script":
-            if not isinstance(fields["background"], bool):
-                raise FormatError(f"background of {path} must be a boolean")
-            tool.background = fields["background"]   # 显式 False 与缺省等价，但为一致性落属性无害
-        else:
-            raise FormatError(
-                f"the background field of {path} is only supported for script tools (current type: {tool_type})")
-    return tool
+    builder = _ToolBuilder(path, identity, project_root)
+    builder.prepare()
+    assemble_fields(builder.fields, builder, specs=_TOOL_FIELD_SPECS)
+    return builder.finish()
 
 
 def _script_tool_from_fya(

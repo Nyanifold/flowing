@@ -1,9 +1,9 @@
-"""Parse declarative ``.fya`` text into a structured declaration document.
+"""Parse declarative ``.fya`` text and dispatch declaration fields.
 
-This module is the lexical front end in the three-stage ``.fya`` pipeline:
-lexical parsing, assembly, and class synthesis. It converts text into a
-:class:`FyaDocument` (or the intermediate :class:`RawFya`) and only performs
-text-to-structure conversion. A :class:`FyaDocument` has three parts:
+The lexical pipeline converts text into a :class:`FyaDocument` (or the
+intermediate :class:`RawFya`). The field pipeline uses :func:`assemble_fields`
+to apply caller-declared policies to a backend assembly object. A
+:class:`FyaDocument` has three parts:
 
 * ``fields`` is the top-level YAML mapping. Scalar ``_`` values have become
   :data:`flowing.parsable.PENDING`, and resource-list fields named by
@@ -41,8 +41,9 @@ entries need an inferred alias.
   reference text; reference classification is performed by
   :func:`flowing.paths.classify_ref`, and actual lookup is performed by the
   relevant registry.
-* It does not recognize resource-specific field names such as ``tools`` or
-  ``args``. The caller declares which fields are resource lists.
+* Apart from the shared ``name`` identity assertion, resource-specific fields
+  such as ``tools`` and ``args`` are interpreted exclusively by caller-supplied
+  :class:`FieldSpec` policies.
 
 .. rubric:: Example
 
@@ -62,15 +63,17 @@ entries need an inferred alias.
     * :data:`flowing.parsable.PENDING` is the unset-value sentinel.
 """
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from flowing.paths import NamingRules
 
 __all__ = [
     "EntryRef",
+    "FieldSpec",
     "FyaDocument",
     "RawFya",
+    "assemble_fields",
     "parse_fya",
     "split_fya",
     "normalize_entries",
@@ -162,6 +165,45 @@ class FyaDocument:
     """Named block paths and their original bodies; no block has been merged into ``fields``."""
     script: str | None
     """Original ``$script`` body, or ``None`` if the block is absent."""
+
+
+class FieldSpec:
+    """Assembly policy for one declaration field.
+
+    ``apply`` receives the caller's assembly target and the declared value. It
+    can validate and normalize the value and compose it into any earlier state
+    on the target. A spec without ``apply`` only marks the field as reserved.
+    ``required`` rejects an absent field, ``None``, or a value treated as
+    missing through ``pending_as_missing``. The shared ``name`` field performs
+    an identity assertion instead of invoking ``apply``.
+    """
+
+    apply: Callable[[Any, Any], None] | None
+    """Field handler called as ``apply(target, value)``."""
+    required: bool
+    """Whether the field must have a concrete declared value."""
+    pending_as_missing: bool
+    """Whether ``PENDING`` is treated as an absent declaration."""
+
+
+def assemble_fields(fields: Mapping[str, Any], target: Any, *,
+                    specs: Mapping[str, FieldSpec]) -> Any:
+    """Dispatch declaration fields onto a caller-owned assembly target.
+
+    Reserved fields are processed in ``specs`` order. The target supplies
+    ``identity`` and ``source`` strings plus ``apply_extra(name, value)``.
+    Unknown fields are forwarded in source mapping order. Handler exceptions
+    propagate unchanged, and the original target is returned for composition
+    with later assembly stages.
+
+    :param fields: Loaded top-level field mapping.
+    :param target: Mutable caller-owned assembly object.
+    :param specs: Reserved-field policies in processing order.
+    :return: The original assembly target.
+    :raises flowing.errors.MissingFieldError: A required field has no value.
+    :raises flowing.errors.NameMismatchError: The declared and inferred names differ.
+    """
+    ...
 
 
 def parse_fya(

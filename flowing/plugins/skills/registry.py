@@ -15,16 +15,10 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from flowing.errors import (
-    FormatError,
-    MissingFieldError,
-    NameMismatchError,
-    SkillNameConflictError,
-    SkillNotFoundError,
-)
+from flowing.errors import FormatError, SkillNameConflictError, SkillNotFoundError
 from flowing.params import InjectionKey, expand_args_schema
 from flowing.parsable import PENDING, Parsable
-from flowing.parser import load_fya_yaml, split_fya
+from flowing.parser import FieldSpec, assemble_fields, load_fya_yaml, split_fya
 from flowing.paths import (
     classify_ref,
     fnmatch_keys,
@@ -404,6 +398,72 @@ def _split_frontmatter(text: str) -> "tuple[str | None, str]":
     return None, text   # 无闭合 ---：视为无 frontmatter（缺 description 报错）
 
 
+def _store_skill_field(attribute):
+    """生成把声明值落到 SkillBuilder 指定属性的字段 handler。"""
+    def apply(target, value):
+        setattr(target, attribute, value)
+    return apply
+
+
+def _apply_skill_args(target, value):
+    if value is not None and not isinstance(value, dict):
+        raise FormatError(f"args field of {target.path} must be a mapping: {value!r}")
+    target.args_schema = expand_args_schema(
+        {k: ({} if v is PENDING else v) for k, v in (value or {}).items()})
+
+
+_SKILL_MD_SPECS = {
+    "name": FieldSpec(pending_as_missing=True),
+    "description": FieldSpec(
+        _store_skill_field("description"), required=True, pending_as_missing=True),
+}
+_SKILL_FYA_SPECS = {
+    **_SKILL_MD_SPECS,
+    "content": FieldSpec(
+        _store_skill_field("content"), required=True, pending_as_missing=True),
+    "args": FieldSpec(_apply_skill_args),
+}
+"""Skill 两种文件形态各自的保留字段分派表。"""
+
+
+class _SkillBuilder:
+    """Skill 装配后端：统一承载字段、正文、额外字段与 on_load。"""
+
+    def __init__(self, path: Path, identity: str, content=None) -> None:
+        self.path = path
+        self.source = str(path)
+        self.identity = identity
+        self.description = None
+        self.content = content
+        self.args_schema: dict[str, Any] = {}
+        self.on_load = None
+        self.extra: dict[str, Any] = {}
+
+    def apply_extra(self, name, value):
+        self.extra[name] = value
+
+    def load_on_load(self, script: "str | None"):
+        if script is None:
+            return
+        namespace: dict[str, Any] = {}
+        exec(compile(script, str(self.path), "exec"), namespace)  # noqa: S102
+        fn = namespace.get("on_load")
+        if fn is not None and not callable(fn):
+            raise FormatError(f"on_load in $script of {self.path} is not callable")
+        self.on_load = fn
+
+    def finish(self) -> Skill:
+        skill = Skill(
+            name=self.identity,
+            description=Parsable(self.description),
+            content=Parsable(self.content, source_dir=self.path.parent),
+            args_schema=self.args_schema,
+            _extra_fields=self.extra)
+        if self.on_load is not None:
+            skill.on_load = types.MethodType(self.on_load, skill)
+        return skill
+
+
 def _parse_skill_md(path: Path, identity: str) -> Skill:
     """``.md`` 形式解析：YAML frontmatter 与 Markdown 正文。内部 API。
 
@@ -414,26 +474,9 @@ def _parse_skill_md(path: Path, identity: str) -> Skill:
     """
     frontmatter, body = _split_frontmatter(path.read_text(encoding="utf-8"))
     fields = load_fya_yaml(frontmatter) if frontmatter is not None else {}
-    explicit_name = fields.get("name")
-    if (explicit_name is not None and explicit_name is not PENDING
-            and explicit_name != identity):
-        raise NameMismatchError(explicit_name, identity, str(path))
-    description = fields.get("description")
-    if description is None or description is PENDING:
-        # MissingFieldError 的第二参按契约是“所属 Agent 类型名”；Skill 无
-        # Agent 类型语境，以定义文件路径充当场定位（spec 未规定 skill 语境的取值）
-        raise MissingFieldError("description", str(path))
-    extra = {k: v for k, v in fields.items() if k not in ("name", "description")}
-    return Skill(name=identity, description=Parsable(description),
-                 # content 以 SKILL 定义文件目录为 $/include 基准（F2）：
-                 # `content: $./notes.md` 解析到同目录 notes.md
-                 content=Parsable(body, source_dir=path.parent),
-                 _extra_fields=extra)
-
-
-_SKILL_FYA_RESERVED = frozenset({"name", "description", "content", "args"})
-"""``.skill.fya`` 保留字段集——其余字段原样收 ``_extra_fields`` （与
-Agent ``_extra`` 的宽松解析策略同构）。"""
+    builder = _SkillBuilder(path, identity, content=body)
+    assemble_fields(fields, builder, specs=_SKILL_MD_SPECS)
+    return builder.finish()
 
 
 def _parse_skill_fya(path: Path, identity: str) -> Skill:
@@ -450,39 +493,7 @@ def _parse_skill_fya(path: Path, identity: str) -> Skill:
             f"{path} contains named blocks unsupported by Skill definitions: {sorted(raw.blocks)}"
             " (Skill body is declared via the content field; $script is only for defining on_load)")
     fields = load_fya_yaml(raw.yaml_text)
-    explicit_name = fields.get("name")
-    if (explicit_name is not None and explicit_name is not PENDING
-            and explicit_name != identity):
-        raise NameMismatchError(explicit_name, identity, str(path))
-    description = fields.get("description")
-    if description is None or description is PENDING:
-        raise MissingFieldError("description", str(path))
-    content = fields.get("content")
-    if content is None or content is PENDING:
-        raise MissingFieldError("content", str(path))
-    raw_args = fields.get("args")
-    if raw_args is not None and not isinstance(raw_args, dict):
-        raise FormatError(f"args field of {path} must be a mapping: {raw_args!r}")
-    args_schema = expand_args_schema(
-        {k: ({} if v is PENDING else v) for k, v in (raw_args or {}).items()})
-    on_load = None
-    if raw.script is not None:
-        namespace: dict[str, Any] = {}
-        # $script 是声明式定义面，与 Agent .fya 的 $script 同一信任级
-        exec(compile(raw.script, str(path), "exec"), namespace)  # noqa: S102
-        fn = namespace.get("on_load")
-        if fn is not None and not callable(fn):
-            raise FormatError(f"on_load in $script of {path} is not callable")
-        on_load = fn
-    extra = {k: v for k, v in fields.items() if k not in _SKILL_FYA_RESERVED}
-    skill = Skill(name=identity, description=Parsable(description),
-                  # content 以 SKILL 定义文件目录为 $/include 基准（F2）：
-                  # `content: $./notes.md` 解析到同目录 notes.md，而不是调用方
-                  # Agent 目录
-                  content=Parsable(content, source_dir=path.parent),
-                  args_schema=args_schema,
-                  _extra_fields=extra)
-    if on_load is not None:
-        # 描述符绑定：self 即本 Skill 实例，框架以 (agent, args) 调用
-        skill.on_load = types.MethodType(on_load, skill)
-    return skill
+    builder = _SkillBuilder(path, identity)
+    assemble_fields(fields, builder, specs=_SKILL_FYA_SPECS)
+    builder.load_on_load(raw.script)
+    return builder.finish()

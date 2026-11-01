@@ -1,10 +1,10 @@
-"""``flowing.parser`` —— ``.fya`` 纯字面前端：把文本切分为结构化声明文档。
+"""``flowing.parser`` —— ``.fya`` 字面前端与声明字段装配机制。
 
 .. rubric:: 功能介绍
 
-本模块是 ``.fya`` 处理三层流水（字面层 → 装配层 → 合成层）中的
-字面层：只做“文本 → 结构化数据”的转换，产出 :class:`FyaDocument`
-（或中间的 :class:`RawFya`）。:class:`FyaDocument` 分三部分：
+字面管线把文本转换为 :class:`FyaDocument`（或中间的 :class:`RawFya`），
+字段管线再由 :func:`assemble_fields` 按调用方声明的策略装配后端对象。
+:class:`FyaDocument` 分三部分：
 
 - ``fields``：顶层 YAML 映射（``_`` 已映射为 :data:`flowing.parsable.PENDING`；
   ``entry_fields`` 声明的资源列表已规范化为 ``list[EntryRef]``）；
@@ -31,7 +31,8 @@
 - 不 merge 具名块（填回规则与导航在装配层）；
 - 不做引用解析：``EntryRef.raw`` 保留原始字符串，形态判别经
   :func:`flowing.paths.classify_ref`，实际查找在各 registry；
-- 不识别任何具体字段名（``tools`` / ``args`` 等对 parser 无意义）。
+- 除共享 ``name`` 身份断言外，不识别资源专属字段；``tools`` / ``args``
+  等字段的语义全部由调用方经 :class:`FieldSpec` 提供。
 
 .. seealso::
 
@@ -44,19 +45,21 @@ from __future__ import annotations   # 注解延迟求值：配合 TYPE_CHECKING
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Collection, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from ruamel.yaml import YAML   # 全项目统一 ruamel（与 flowing.model 同库）
 from ruamel.yaml.error import YAMLError
 
-from flowing.errors import FormatError
+from flowing.errors import FormatError, MissingFieldError, NameMismatchError
 from flowing.parsable import PENDING
 from flowing.paths import NamingRules, classify_ref, infer_name
 
 __all__ = [
     "EntryRef",
+    "FieldSpec",
     "FyaDocument",
     "RawFya",
+    "assemble_fields",
     "parse_fya",
     "split_fya",
     "normalize_entries",
@@ -161,6 +164,113 @@ class FyaDocument:
 
     script: str | None
     """``$script`` 块原文；无则 ``None``。"""
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    """一个声明字段的装配策略。
+
+    .. rubric:: 功能介绍
+
+    :func:`assemble_fields` 按 specs 表的声明顺序分派字段。``apply`` 接收
+    调用方的装配对象与字段值，把校验、归一化和状态合成留给声明方；缺省
+    ``apply`` 的条目只把字段标记为保留字段，不执行其他动作。
+
+    .. rubric:: 使用示例
+
+    .. code-block:: python
+
+        def apply_description(target, value):
+            target.description = value
+
+        specs = {
+            "name": FieldSpec(pending_as_missing=True),
+            "description": FieldSpec(apply_description, required=True),
+        }
+
+    .. rubric:: 行为要点
+
+    - ``required=True`` 时，字段未声明、值为 ``None``，或按
+      ``pending_as_missing`` 规则视同未声明 → :class:`MissingFieldError`。
+    - ``pending_as_missing=False`` 时 :data:`PENDING` 是实际声明值，照常
+      进入 ``apply``；为 ``True`` 时视同未声明。
+    - ``name`` 是共享身份断言字段：非空声明值与 ``target.identity`` 不同
+      → :class:`NameMismatchError`，不调用 ``apply``。
+
+    .. seealso:: :func:`assemble_fields` —— 字段分派内核。
+    """
+
+    apply: Callable[[Any, Any], None] | None = None
+    """字段处理器，参数为 ``(target, value)``；缺省仅保留字段。"""
+
+    required: bool = False
+    """字段是否必须具有实际声明值。"""
+
+    pending_as_missing: bool = False
+    """:data:`PENDING` 是否视同未声明。"""
+
+
+_FIELD_MISSING = object()
+"""字段未声明的内部哨兵。"""
+
+
+def assemble_fields(fields: Mapping[str, Any], target: Any, *,
+                    specs: Mapping[str, FieldSpec]) -> Any:
+    """按声明策略把字段逐步装配到目标对象。
+
+    .. rubric:: 功能介绍
+
+    这是声明式文件后端的共享分派机制，不构造固定中间产物。``target`` 是
+    调用方私有的装配对象，必须提供字符串属性 ``identity`` 与 ``source``，
+    以及 ``apply_extra(name, value)`` 方法。字段 handler 可直接读取此前
+    合成到 target 上的状态，因此允许显式的阶段与字段依赖。
+
+    .. rubric:: 使用示例
+
+    .. code-block:: python
+
+        assemble_fields(doc.fields, builder, specs={
+            "name": FieldSpec(),
+            "metadata": FieldSpec(apply_metadata),
+            "args": FieldSpec(apply_args),
+        })
+
+    .. rubric:: 行为要点
+
+    - 按 ``specs`` 的顺序处理保留字段；未声明的可选字段不调用 handler。
+    - ``name`` 执行身份一致性断言；``None`` 视同未声明，PENDING 是否
+      视同未声明由其 :class:`FieldSpec` 决定。
+    - 未列入 specs 的字段按原映射顺序逐个交给 ``target.apply_extra``。
+    - handler 抛出的异常原样传播，不包装、不中断语义。
+    - 返回原 ``target``，便于调用方继续组合后续装配阶段。
+
+    :param fields: 已加载的顶层字段映射。
+    :param target: 调用方的可变装配对象。
+    :param specs: 保留字段名到装配策略的映射，声明顺序即处理顺序。
+    :return: 原装配对象。
+    :raises flowing.errors.MissingFieldError: 必填字段无实际声明值。
+    :raises flowing.errors.NameMismatchError: 声明名与推断身份不符。
+    """
+
+    for name, spec in specs.items():
+        value = fields.get(name, _FIELD_MISSING)
+        pending_missing = value is PENDING and spec.pending_as_missing
+        if name == "name":
+            if value is _FIELD_MISSING or value is None or pending_missing:
+                continue
+            if value != target.identity:
+                raise NameMismatchError(value, target.identity, target.source)
+            continue
+        if value is _FIELD_MISSING or pending_missing or (spec.required and value is None):
+            if spec.required:
+                raise MissingFieldError(name, target.source)
+            continue
+        if spec.apply is not None:
+            spec.apply(target, value)
+    for name, value in fields.items():
+        if name not in specs:
+            target.apply_extra(name, value)
+    return target
 
 
 # ---------------------------------------------------------------------------

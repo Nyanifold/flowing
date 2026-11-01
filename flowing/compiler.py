@@ -81,14 +81,16 @@ from typing import Any, Mapping
 
 from ruamel.yaml import YAML   # 全项目统一 ruamel（meta 读写与 parser 同库）
 
-from flowing.errors import (
-    ArtifactModifiedError,
-    CompileError,
-    FormatError,
-    NameMismatchError,
-)
+from flowing.errors import ArtifactModifiedError, CompileError, FormatError
 from flowing.params import bridge_properties, expand_args_schema
-from flowing.parser import EntryRef, FyaDocument, parse_fya, split_as
+from flowing.parser import (
+    EntryRef,
+    FieldSpec,
+    FyaDocument,
+    assemble_fields,
+    parse_fya,
+    split_as,
+)
 from flowing.parsable import PENDING, Parsable
 from flowing.paths import infer_name, kebab_to_pascal
 from flowing.subagents import _expand_glob_entries
@@ -459,6 +461,146 @@ def _source_file_value(fya_path: Path,
     return str(resolved)
 
 
+def _store_agent_field(attribute):
+    """生成把声明值落到 AgentBuilder 指定属性的字段 handler。"""
+    def apply(target, value):
+        setattr(target, attribute, value)
+    return apply
+
+
+def _store_agent_resources(attribute):
+    """生成资源列表字段 handler，空值与缺省统一为空列表。"""
+    def apply(target, value):
+        setattr(target, attribute, value or [])
+    return apply
+
+
+def _apply_agent_class_name(target, value):
+    if value is not None:
+        target.class_name = value
+
+
+def _apply_agent_metadata(target, value):
+    if not isinstance(value, Mapping):
+        raise FormatError(f"metadata field of {target.fya_path} must be a mapping")
+    target.metadata = value
+
+
+def _apply_agent_args(target, value):
+    if not isinstance(value, Mapping):
+        raise FormatError(f"args field of {target.fya_path} must be a mapping")
+    target.args_field = value
+
+
+_AGENT_FIELD_SPECS = {
+    "name": FieldSpec(),
+    "class_name": FieldSpec(_apply_agent_class_name),
+    "description": FieldSpec(_store_agent_field("description")),
+    "system_prompt": FieldSpec(_store_agent_field("system_prompt")),
+    "model_tag": FieldSpec(_store_agent_field("model_tag")),
+    "metadata": FieldSpec(_apply_agent_metadata),
+    "tools": FieldSpec(_store_agent_resources("tools_refs")),
+    "subagents": FieldSpec(_store_agent_resources("subagent_refs")),
+    "args": FieldSpec(_apply_agent_args),
+}
+"""Agent 保留字段的声明式分派表。"""
+
+
+class _AgentBuilder:
+    """Agent 编译后端：在自身状态上完成资源、字段、脚本与源码合成。"""
+
+    def __init__(self, fya_path: Path, doc: FyaDocument,
+                 project_root: "Path | None") -> None:
+        self.fya_path = fya_path
+        self.doc = doc
+        self.source = str(fya_path)
+        self.fya_hash = _fya_hash(doc)
+        self.root = project_root if project_root is not None else _project_root()
+        self.identity = ""
+        self.class_name = ""
+        self.description = _MISSING
+        self.system_prompt = _MISSING
+        self.model_tag = _MISSING
+        self.metadata = _MISSING
+        self.tools_refs: list[EntryRef] = []
+        self.subagent_refs: list[EntryRef] = []
+        self.args_field = _MISSING
+        self.extra: dict[str, Any] = {}
+
+    def apply_extra(self, name, value):
+        self.extra[name] = value
+
+    def prepare(self):
+        """展开资源并合并具名块，随后确定身份与缺省类名。"""
+        fields = self.doc.fields
+        from flowing.agent_registry import _agent_glob_accept
+        from flowing.tool.core import TOOL_NAMING
+        from flowing.tool.registry import _tool_glob_accept
+        field_naming = {"tools": TOOL_NAMING, "subagents": _agent_naming()}
+        glob_accept = {"tools": _tool_glob_accept, "subagents": _agent_glob_accept}
+        for field_name in _ENTRY_FIELDS:
+            if field_name in fields:
+                items = fields[field_name]
+                if not isinstance(items, list):
+                    raise FormatError(f"resource list field {field_name!r} must be a YAML list")
+                fields[field_name] = _expand_glob_entries(
+                    items, naming=field_naming[field_name],
+                    source_dir=self.fya_path.parent, project_root=self.root,
+                    glob_accept=glob_accept[field_name])
+        _merge_named_blocks(fields, self.doc.blocks)
+        self.identity = infer_name(self.fya_path, naming=_agent_naming())
+        self.class_name = kebab_to_pascal(self.identity)
+        if not self.class_name.endswith("Agent"):
+            self.class_name += "Agent"
+
+    def finish(self) -> _Assembly:
+        """按字段装配结果处理脚本与参数，发射最终源码。"""
+        script = self.doc.script or ""
+        need_wrapper = bool(self.extra or self.tools_refs or self.subagent_refs)
+        user_setup_fn = None
+        setup_params: frozenset[str] | None = None
+        module_script = ""
+        future_imports: list[str] = []
+        if script.strip():
+            if need_wrapper:
+                script = _rename_user_setup(script)
+            user_setup_fn = _script_setup_fn(
+                script, _USER_SETUP_NAME if need_wrapper else "setup", self.fya_path)
+            module_script, script, future_imports = _split_script(script)
+
+        args_props: dict[str, Any] | None
+        if self.args_field is not _MISSING:
+            args_props = expand_args_schema(self.args_field)
+            if user_setup_fn is not None:
+                derived_props, setup_params = _setup_signature(
+                    user_setup_fn, class_name=self.class_name)
+                if derived_props is not None:
+                    for pname in derived_props:
+                        if pname not in args_props:
+                            raise FormatError(
+                                f"{self.fya_path}: setup parameter {pname!r} has no corresponding field in the args: declaration")
+        elif user_setup_fn is not None:
+            args_props, setup_params = _setup_signature(
+                user_setup_fn, class_name=self.class_name)
+        else:
+            args_props = None
+
+        if self.description is _MISSING and user_setup_fn is not None and user_setup_fn.__doc__:
+            self.description = inspect.cleandoc(user_setup_fn.__doc__).strip()
+
+        source = _emit_source(
+            self.fya_path,
+            project_root=self.root, class_name=self.class_name,
+            description=self.description, system_prompt=self.system_prompt,
+            model_tag=self.model_tag, metadata=self.metadata,
+            args_props=args_props, script=script,
+            module_script=module_script, future_imports=future_imports,
+            tools_refs=self.tools_refs, subagent_refs=self.subagent_refs, extra=self.extra,
+            has_user_setup=user_setup_fn is not None,
+            need_wrapper=need_wrapper, setup_params=setup_params)
+        return _Assembly(source=source, class_name=self.class_name, fya_hash=self.fya_hash)
+
+
 def _build(fya_path: Path, *,
            project_root: "Path | None" = None) -> _Assembly:
     """``.fya`` → 发射源码（解析 → 装配 → 合成三步一体；内存/落盘两形态共享）。
@@ -484,116 +626,15 @@ def _build(fya_path: Path, *,
     fya_path = Path(fya_path)
     try:
         text = fya_path.read_text(encoding="utf-8")
-        doc = parse_fya(text)   # entry_fields 留空：glob 分流后再规范化（见 docstring）
+        doc = parse_fya(text)
     except FormatError:
         raise
     except Exception as exc:
         raise CompileError(f"failed to parse {fya_path}: {exc}") from exc
-    fya_hash = _fya_hash(doc)
-    fields = doc.fields
-    root = project_root if project_root is not None else _project_root()   # @/ 基准（F3）
-
-    # 资源列表字段：形态校验 + glob 展开（先显式后 glob、同资源跳过——
-    # _expand_glob_entries 入参是规范化之前的原始 YAML 列表项）；
-    # tools / subagents 字段各接资源形态过滤（非本字段形态的 glob 命中
-    # 跳过 + 告警，如共享 impl.py / 工具定义 .tool.fya / 无入口子目录），
-    # 别名推断的 naming 规则表同样按字段分派（.tool.fya 需 TOOL_NAMING
-    # 才能剥出合法别名——用 AGENT_NAMING 会残留 .tool 段报 FormatError）
-    from flowing.agent_registry import _agent_glob_accept   # 函数内 import：模块头依赖图保持单向
-    from flowing.tool.core import TOOL_NAMING   # 同上
-    from flowing.tool.registry import _tool_glob_accept   # 同上
-    _FIELD_NAMING = {"tools": TOOL_NAMING, "subagents": _agent_naming()}
-    _GLOB_ACCEPT = {"tools": _tool_glob_accept, "subagents": _agent_glob_accept}
-    for field_name in _ENTRY_FIELDS:
-        if field_name in fields:
-            items = fields[field_name]
-            if not isinstance(items, list):
-                raise FormatError(f"resource list field {field_name!r} must be a YAML list")
-            fields[field_name] = _expand_glob_entries(
-                items, naming=_FIELD_NAMING[field_name],
-                source_dir=fya_path.parent, project_root=root,
-                glob_accept=_GLOB_ACCEPT[field_name])
-
-    # 装配：具名块填回（四条导航规则）
-    _merge_named_blocks(fields, doc.blocks)
-
-    # 身份名与类名
-    identity = infer_name(fya_path, naming=_agent_naming())
-    declared_name = fields.pop("name", None)
-    if declared_name is not None and declared_name != identity:
-        raise NameMismatchError(str(declared_name), identity, str(fya_path))
-    class_name = fields.pop("class_name", None)
-    if class_name is None:
-        class_name = kebab_to_pascal(identity)
-        if not class_name.endswith("Agent"):   # 后缀策略：始终保证以 Agent 结尾
-            class_name += "Agent"
-
-    # 已知字段分流（未知字段落 _extra）
-    description = fields.pop("description", _MISSING)
-    system_prompt = fields.pop("system_prompt", _MISSING)
-    model_tag = fields.pop("model_tag", _MISSING)
-    metadata = fields.pop("metadata", _MISSING)
-    if metadata is not _MISSING and not isinstance(metadata, Mapping):
-        raise FormatError(f"metadata field of {fya_path} must be a mapping")
-    tools_refs: list[EntryRef] = fields.pop("tools", None) or []
-    subagent_refs: list[EntryRef] = fields.pop("subagents", None) or []
-    args_field = fields.pop("args", _MISSING)
-    if args_field is not _MISSING and not isinstance(args_field, Mapping):
-        raise FormatError(f"args field of {fya_path} must be a mapping")
-    extra = fields   # 其余字段全部落 _extra（框架不解释，扩展自行 resolve）
-
-    # $script：有装配工作（_extra / 条目绑定）时改名用户 setup 并生成包装；
-    # 探测 exec 用未拆分的原文（注解求值依赖其顶层 import 的名字），
-    # 发射前再二分：self 方法留类体段，其余语句归模块级段
-    script = doc.script or ""
-    need_wrapper = bool(extra or tools_refs or subagent_refs)
-    user_setup_fn = None
-    setup_params: frozenset[str] | None = None
-    module_script = ""
-    future_imports: list[str] = []
-    if script.strip():
-        if need_wrapper:
-            script = _rename_user_setup(script)
-        user_setup_fn = _script_setup_fn(
-            script, _USER_SETUP_NAME if need_wrapper else "setup", fya_path)
-        module_script, script, future_imports = _split_script(script)
-
-    # args 桥接：显式 args: 优先；缺省从用户 setup 签名推导
-    args_props: dict[str, Any] | None
-    if args_field is not _MISSING:
-        args_props = expand_args_schema(args_field)
-        if user_setup_fn is not None:
-            derived_props, setup_params = _setup_signature(user_setup_fn, class_name=class_name)
-            if derived_props is not None:
-                # 校验对照（参数必须有对应字段；类型兼容检查未实现）
-                for pname in derived_props:
-                    if pname not in args_props:
-                        raise FormatError(
-                            f"{fya_path}: setup parameter {pname!r} has no corresponding field in the args: declaration")
-    elif user_setup_fn is not None:
-        args_props, setup_params = _setup_signature(user_setup_fn, class_name=class_name)
-    else:
-        args_props = None
-
-    # description 缺省：.fya 未写 description 字段时，取用户 setup 方法的
-    # docstring **整体**（cleandoc 全文）作为 agent 描述（与工具侧
-    # docstring 整体回退同口径；无 setup 或无 docstring → 维持缺省）
-    if description is _MISSING:
-        if user_setup_fn is not None and user_setup_fn.__doc__:
-            import inspect
-            description = inspect.cleandoc(user_setup_fn.__doc__).strip()
-
-    source = _emit_source(
-        fya_path,
-        project_root=root, class_name=class_name,
-        description=description, system_prompt=system_prompt,
-        model_tag=model_tag, metadata=metadata,
-        args_props=args_props, script=script,
-        module_script=module_script, future_imports=future_imports,
-        tools_refs=tools_refs, subagent_refs=subagent_refs, extra=extra,
-        has_user_setup=user_setup_fn is not None,
-        need_wrapper=need_wrapper, setup_params=setup_params)
-    return _Assembly(source=source, class_name=class_name, fya_hash=fya_hash)
+    builder = _AgentBuilder(fya_path, doc, project_root)
+    builder.prepare()
+    assemble_fields(doc.fields, builder, specs=_AGENT_FIELD_SPECS)
+    return builder.finish()
 
 
 def _emit_source(
