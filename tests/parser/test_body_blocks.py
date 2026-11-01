@@ -10,7 +10,7 @@ from flowing.errors import FormatError
 from flowing.parser import parse_fya, split_fya
 
 
-def test_body_ends_at_direct_script_header():
+def test_bare_script_header_after_body_is_content():
     raw = split_fya(textwrap.dedent("""\
         description: demo
         ---
@@ -20,9 +20,9 @@ def test_body_ends_at_direct_script_header():
         $script:
         pass
         """))
-    assert raw.body == "# Prompt\n\nBody text.\n"
+    assert raw.body == "# Prompt\n\nBody text.\n$script:\npass\n"
     assert raw.blocks == {}
-    assert raw.script == "pass\n"
+    assert raw.script is None
 
 
 def test_body_accepts_legacy_separator_before_script():
@@ -47,6 +47,7 @@ def test_fenced_separators_and_headers_are_body_content():
         $script:
         ```
         After
+        ---
         $script:
         pass
         """))
@@ -56,7 +57,7 @@ def test_fenced_separators_and_headers_are_body_content():
 
 
 def test_tilde_fence_and_longer_closing_fence():
-    raw = split_fya("---\n~~~md\n$fake:\n---\n~~~~\nBody\n$script:\npass")
+    raw = split_fya("---\n~~~md\n$fake:\n---\n~~~~\nBody\n---\n$script:\npass")
     assert "$fake:\n---\n" in raw.body
     assert raw.script == "pass"
 

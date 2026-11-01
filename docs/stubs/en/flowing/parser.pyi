@@ -25,7 +25,7 @@ entries need an inferred alias.
 * A document contains top-level YAML, an optional anonymous body, and zero or
   more named blocks. A ``---`` immediately followed by a valid
   ``$<dotted.path>:`` starts a named block; another ``---`` after complete YAML
-  starts the anonymous body. A column-zero header can end the anonymous body.
+  starts the anonymous body. Only ``---`` plus a valid header starts a named block.
 * Markdown fences inside anonymous and named bodies take precedence over
   splitting: ``---`` and ``$key:`` inside a fence are content, and an unclosed
   fence extends to end of file.
@@ -264,9 +264,9 @@ def split_fya(text: str) -> RawFya:
 
     A ``---`` immediately followed by a valid ``$<dotted.path>:`` always uses
     the legacy named-block form. Any other ``---`` after complete top-level YAML
-    starts one anonymous body. The body can end at a column-zero block header,
-    with or without a preceding ``---``. Ordinary separators inside the body
-    remain content.
+    starts one anonymous body. Only a later ``---`` plus a valid block header
+    ends it and starts a named block. A bare ``$key:`` inside the body remains
+    content, as are ordinary separators without a valid following header.
 
     .. rubric:: Behavior notes
 
@@ -292,7 +292,7 @@ def split_fya(text: str) -> RawFya:
 
     .. code-block:: python
 
-        raw = split_fya("description: demo\\n---\\nHello\\n$script:\\npass")
+        raw = split_fya("description: demo\\n---\\nHello\\n---\\n$script:\\npass")
         raw.body    # "Hello\\n"
         raw.script  # "pass"
     """

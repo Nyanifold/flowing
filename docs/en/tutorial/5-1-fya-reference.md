@@ -52,14 +52,15 @@ in `_extra` (extensions read them via `__getattr__`).
   description: Coding assistant
   ---
   You are a coding assistant. Read the relevant code before making minimal edits.
+  ---
   $script:
   async def setup(self):
       pass
   ```
 
 - `$system_prompt:` / `$description:` / `$script:` are regular named blocks
-  (multi-line raw content). After an anonymous body, `$script:` can start the
-  next named block directly; the legacy `---` + `$script:` form also works.
+  (multi-line raw content). A named block requires `---` immediately followed
+  by its header; a bare `$script:` inside an anonymous body is ordinary content.
 - **Deep blocks are addressed by alias**: `$subagents.greet.args.style.description:`
   points at the empty slot of greet's override body — "list segments match by
   `EntryRef.alias`", and a miss raises `FormatError`;

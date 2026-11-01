@@ -14,6 +14,7 @@ def test_body_named_block_then_legacy_script():
     raw = split_fya(textwrap.dedent("""\
         ---
         Body
+        ---
         $description:
         Description
         ---
@@ -29,6 +30,7 @@ def test_body_then_multiple_named_blocks_and_script():
     raw = split_fya(textwrap.dedent("""\
         ---
         Body
+        ---
         $description:
         First
         ---
@@ -43,8 +45,8 @@ def test_body_then_multiple_named_blocks_and_script():
     assert raw.script == "pass\n"
 
 
-def test_blank_body_can_end_at_direct_script_header():
-    raw = split_fya("---\n\n$script:\npass")
+def test_blank_body_can_end_at_legacy_script_header():
+    raw = split_fya("---\n\n---\n$script:\npass")
     assert raw.body == "\n"
     assert raw.script == "pass"
 
@@ -68,7 +70,7 @@ def test_named_block_plain_separator_then_next_named_block():
 
 
 def test_direct_script_after_body_named_block_is_named_content():
-    raw = split_fya("---\nBody\n$description:\nDesc\n$script:\nnot a script")
+    raw = split_fya("---\nBody\n---\n$description:\nDesc\n$script:\nnot a script")
     assert raw.body == "Body\n"
     assert raw.blocks == {"description": "Desc\n$script:\nnot a script"}
     assert raw.script is None
@@ -81,6 +83,7 @@ def test_fences_reset_across_body_named_block_and_script():
         ```md
         $body_fake:
         ```
+        ---
         $description:
         Desc
         ~~~md
@@ -105,6 +108,7 @@ def test_body_then_named_plain_separator_then_script():
     raw = split_fya(textwrap.dedent("""\
         ---
         Body
+        ---
         $description:
         Desc
         ---
@@ -128,6 +132,7 @@ def test_duplicate_path_after_body_transition_is_rejected():
         split_fya(textwrap.dedent("""\
             ---
             Body
+            ---
             $description:
             First
             ---

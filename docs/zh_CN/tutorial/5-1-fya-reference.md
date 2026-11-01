@@ -48,13 +48,14 @@ metadata: …                   # 任意静态键值（框架不解释）
   description: 编码助手
   ---
   你是编码助手。优先阅读相关代码，再给出最小修改。
+  ---
   $script:
   async def setup(self):
       pass
   ```
 
 - `$system_prompt:` / `$description:` / `$script:` 是常规具名块（多行原文）；
-  匿名正文后的 `$script:` 可直接开始具名块，也可写成旧式 `---` + `$script:`。
+  named block 必须由 `---` 后紧跟块头引出，匿名正文中的裸 `$script:` 只是正文。
 - **深层块按别名寻址**：`$subagents.greet.args.style.description:` 指向
   greet 条目的覆写体空槽——“列表段按 EntryRef.alias 匹配”，未命中
   报 `FormatError`；

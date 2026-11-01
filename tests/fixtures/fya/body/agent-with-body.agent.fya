@@ -11,6 +11,7 @@ $script:
 ```
 
 The real script starts next.
+---
 $script:
 def helper():
     return "body-agent"

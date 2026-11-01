@@ -21,7 +21,7 @@
 
 - 文件 = 顶层 YAML 段 + 可选匿名正文 + 0..n 个具名块；``---`` 后紧跟
   合法 ``$<点分路径>:`` 时按具名块分隔，完整 YAML 后的其他 ``---``
-  开始匿名正文；匿名正文可直接以 column-0 块头结束后继块；
+  开始匿名正文；匿名正文只以 ``--- + 块头`` 结束后继具名块；
 - 匿名正文与具名块内的 Markdown 围栏优先于分节：围栏中的 ``---`` 与
   ``$key:`` 都是内容，未闭合围栏延伸到 EOF；
 - ``$script`` 是保留块名：内容单独取出，不进 ``blocks``；
@@ -411,8 +411,8 @@ def split_fya(text: str) -> RawFya:
 
     切分器按 YAML、匿名正文和具名块三种上下文工作。``---`` 独占一行且
     次行是合法 ``$<点分路径>:`` 时，始终沿用旧式具名块分隔语法；在完整
-    顶层 YAML 后出现的其他 ``---`` 开始匿名正文。匿名正文可用 column-0
-    块头直接结束后继具名块，也可继续使用 ``--- + 块头`` 的旧式写法。
+    顶层 YAML 后出现的其他 ``---`` 开始匿名正文。匿名正文只由下一个
+    ``--- + 合法块头`` 结束后继具名块；裸 ``$key:`` 始终是正文。
 
     .. rubric:: 行为要点
 
@@ -425,15 +425,15 @@ def split_fya(text: str) -> RawFya:
       ``---``、``$key:`` 与 ``$script:`` 全是内容，未闭合围栏延伸到 EOF。
     - 顶层 YAML 的候选分隔符先经 YAML 加载器试解析前缀；前缀不完整时
       ``---`` 属 YAML 内容，因此跨行流标量不会误切分。
-    - 具名块中的 column-0 ``$key:`` 不单独开块，保持旧语料语义；其后继块
-      仍由 ``--- + 块头`` 引出。
+    - 匿名正文与具名块中的裸 ``$key:`` 都不单独开块；后继具名块只能由
+      ``--- + 块头`` 引出。
     - 块体保留原文；``$script`` 单独进 :attr:`RawFya.script`。
 
     .. rubric:: 使用示例
 
     .. code-block:: python
 
-        raw = split_fya("description: demo\\n---\\n你好，Agent。\\n$script:\\npass")
+        raw = split_fya("description: demo\\n---\\n你好，Agent。\\n---\\n$script:\\npass")
         # raw.body == "你好，Agent。\\n"
         # raw.script == "pass"
 
@@ -508,16 +508,6 @@ def split_fya(text: str) -> RawFya:
             if index + 1 < len(lines) and lines[index + 1].startswith("$"):
                 close_current()
                 _separated_header_at(lines, index + 1)
-
-        if current_kind == "body":
-            header = _block_header_at(lines, index)
-            if header is not None:
-                close_current()
-                current_kind = "block"
-                current_path = header
-                parts = []
-                index += 1
-                continue
 
         marker = _fence_start(line)
         if marker is not None:

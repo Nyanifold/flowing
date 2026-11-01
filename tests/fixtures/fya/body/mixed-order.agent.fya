@@ -1,6 +1,7 @@
 ---
 # Mixed-order system prompt
 
+---
 $description:
 Agent with body, a named block, and a script
 ---

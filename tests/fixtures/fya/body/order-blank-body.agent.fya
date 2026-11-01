@@ -1,5 +1,6 @@
 ---
 
+---
 $script:
 def helper():
     return "blank-body"

@@ -4,6 +4,7 @@ Body with a fence.
 ---
 $body_fake:
 ```
+---
 $description:
 Named block with another fence.
 ~~~md

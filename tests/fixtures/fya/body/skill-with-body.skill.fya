@@ -9,6 +9,7 @@ $script:
 ~~~
 
 Check error paths first.
+---
 $script:
 def on_load(agent, args):
     return "loaded"

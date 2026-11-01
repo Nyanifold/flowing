@@ -1,5 +1,6 @@
 ---
 Body before a named block.
+---
 $description:
 Named description.
 $script:
