@@ -1,0 +1,8 @@
+description: "first line
+  ---
+second line"
+other: 'single quoted
+  ---
+still scalar'
+---
+Anonymous body starts here.

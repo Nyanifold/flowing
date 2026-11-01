@@ -1,0 +1,5 @@
+type: cli
+description: Tool with a forbidden body
+command: echo hello
+---
+This body has no Tool semantics.

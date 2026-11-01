@@ -41,17 +41,34 @@ Legacy fields such as `model:` do not exist — the model is resolved only
 through `model_tag` (see 0-1). Fields the framework does not recognize land
 in `_extra` (extensions read them via `__getattr__`).
 
-### Named blocks and deep blocks
+### Anonymous body blocks, named blocks, and deep blocks
 
-- `$system_prompt:` / `$description:` / `$script:` are regular blocks
-  (multi-line raw content);
+- A `---` followed by ordinary text after the top-level YAML starts an
+  anonymous body block. Agent maps it to `system_prompt`, Skill maps it to
+  `content`, and Tool rejects it. Declaring a concrete value through the
+  corresponding YAML field as well raises `FormatError`:
+
+  ```text
+  description: Coding assistant
+  ---
+  You are a coding assistant. Read the relevant code before making minimal edits.
+  $script:
+  async def setup(self):
+      pass
+  ```
+
+- `$system_prompt:` / `$description:` / `$script:` are regular named blocks
+  (multi-line raw content). After an anonymous body, `$script:` can start the
+  next named block directly; the legacy `---` + `$script:` form also works.
 - **Deep blocks are addressed by alias**: `$subagents.greet.args.style.description:`
   points at the empty slot of greet's override body — "list segments match by
   `EntryRef.alias`", and a miss raises `FormatError`;
 - Writing into an empty slot: `style: {}` (an explicit empty patch).
-- Layout discipline: a `---` must be followed by a block header (comment
-  lines cannot sit between blocks; they can only live in the YAML header);
-- A line starting with `#` inside raw block content is treated as body text.
+- A `---` immediately followed by a valid header always starts a legacy named
+  block. A following line that starts with `$` but is not a valid header is an
+  error. Inside Markdown code fences (``` or ~~~) within anonymous or named
+  bodies, `---` and `$key:` are ordinary content; an unclosed fence extends to
+  end of file.
 
 ### glob expansion and `as`
 

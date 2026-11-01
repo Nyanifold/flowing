@@ -1,0 +1,14 @@
+description: Skill declared with an anonymous body
+---
+# Review checklist
+
+~~~markdown
+---
+$not_a_block:
+$script:
+~~~
+
+Check error paths first.
+$script:
+def on_load(agent, args):
+    return "loaded"

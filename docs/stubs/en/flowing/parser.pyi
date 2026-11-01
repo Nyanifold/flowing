@@ -3,7 +3,7 @@
 The lexical pipeline converts text into a :class:`FyaDocument` (or the
 intermediate :class:`RawFya`). The field pipeline uses :func:`assemble_fields`
 to apply caller-declared policies to a backend assembly object. A
-:class:`FyaDocument` has three parts:
+:class:`FyaDocument` has four parts:
 
 * ``fields`` is the top-level YAML mapping. Scalar ``_`` values have become
   :data:`flowing.parsable.PENDING`, and resource-list fields named by
@@ -12,6 +12,7 @@ to apply caller-declared policies to a backend assembly object. A
   path is introduced in the source by a header such as ``$system_prompt:``.
   The parser does not merge blocks into ``fields``; merging is an assembly-
   layer responsibility.
+* ``body`` contains the original anonymous body block.
 * ``script`` contains the original body of the optional ``$script`` block.
 
 The parser is resource-neutral and defines no keywords such as ``agent``,
@@ -21,11 +22,13 @@ entries need an inferred alias.
 
 .. rubric:: Lexical rules
 
-* A document consists of a top-level YAML section followed by zero or more
-  blocks. A separator is a line containing only ``---``; the following line
-  must be a block header of the form ``$<dotted.path>:``. Each path segment
-  contains only ASCII letters, digits, underscores, and hyphens; list indices
-  are not supported.
+* A document contains top-level YAML, an optional anonymous body, and zero or
+  more named blocks. A ``---`` immediately followed by a valid
+  ``$<dotted.path>:`` starts a named block; another ``---`` after complete YAML
+  starts the anonymous body. A column-zero header can end the anonymous body.
+* Markdown fences inside anonymous and named bodies take precedence over
+  splitting: ``---`` and ``$key:`` inside a fence are content, and an unclosed
+  fence extends to end of file.
 * ``$script`` is reserved. Its body is returned in ``script`` and is not
   included in ``blocks``.
 * A YAML scalar whose string value is exactly ``_`` maps recursively to
@@ -140,6 +143,8 @@ class RawFya:
     """Named block paths and their original bodies, excluding ``$script``."""
     script: str | None
     """Original ``$script`` body, or ``None`` if the block is absent."""
+    body: str | None
+    """Original anonymous body; ``""`` when empty and ``None`` when absent."""
 
 
 class FyaDocument:
@@ -165,6 +170,8 @@ class FyaDocument:
     """Named block paths and their original bodies; no block has been merged into ``fields``."""
     script: str | None
     """Original ``$script`` body, or ``None`` if the block is absent."""
+    body: str | None
+    """Original anonymous body for a backend to map to its semantic field."""
 
 
 class FieldSpec:
@@ -215,10 +222,10 @@ def parse_fya(
     """Parse a complete ``.fya`` document and normalize selected list fields.
 
     Parsing proceeds in three steps: :func:`split_fya` separates the YAML,
-    named blocks, and script; :func:`load_fya_yaml` loads the YAML and maps
-    ``_`` values to ``PENDING``; then fields named in ``entry_fields`` are
-    converted to lists of :class:`EntryRef`. Other YAML fields are left
-    unchanged. Named blocks remain separate for the assembly layer to merge.
+    anonymous body, named blocks, and script; :func:`load_fya_yaml` loads the
+    YAML and maps ``_`` values to ``PENDING``; then fields named in
+    ``entry_fields`` are converted to lists of :class:`EntryRef`. Other YAML
+    fields are left unchanged. Named blocks remain separate for assembly.
 
     :param text: Complete source text of the ``.fya`` document.
     :param entry_fields: Names of fields whose list entries should be
@@ -226,7 +233,8 @@ def parse_fya(
     :param naming: Rules for inferring aliases from path-form entries. It is
         needed when normalization encounters a path-shaped entry and can be
         omitted for other reference forms.
-    :return: Parsed document containing fields, named blocks, and script text.
+    :return: Parsed document containing fields, an anonymous body, named blocks,
+        and script text.
     :raises flowing.errors.FormatError: The document has invalid block syntax,
         invalid YAML, a non-mapping top-level value, or a selected resource
         field that is not a list.
@@ -252,48 +260,41 @@ def parse_fya(
 
 
 def split_fya(text: str) -> RawFya:
-    """Separate top-level YAML, named blocks, and the optional ``$script`` block.
+    """Separate top-level YAML, an anonymous body, named blocks, and ``$script``.
 
-    This function splits text only; it does not interpret YAML. All text
-    before the first line containing only ``---`` is the top-level YAML
-    section. If the document starts with that separator, the YAML section is
-    empty. After each separator, the next line must be a header of the form
-    ``$dotted.path:``. Each path segment may contain ASCII letters, digits,
-    underscores, or hyphens, but not list indices. A block body is retained
-    verbatim from the line after its header through the next separator or end
-    of input: indentation and a trailing newline are preserved. The reserved
-    ``$script`` body is returned separately instead of appearing in
-    ``blocks``.
+    A ``---`` immediately followed by a valid ``$<dotted.path>:`` always uses
+    the legacy named-block form. Any other ``---`` after complete top-level YAML
+    starts one anonymous body. The body can end at a column-zero block header,
+    with or without a preceding ``---``. Ordinary separators inside the body
+    remain content.
 
     .. rubric:: Behavior notes
 
-    - Duplicate block paths raise :class:`flowing.errors.FormatError`.
-      Different capitalization counts as a different key; paths are not
-      normalized, so an unresolved typo is reported later by the assembly
-      layer. A second ``$script`` block also raises ``FormatError``.
-    - A missing or invalid header after ``---`` raises ``FormatError``. This
-      includes empty path segments, disallowed characters, and ``[n]`` index
-      segments.
-    - A block body may be an empty string. An empty body is still a declared
-      value and is distinct from a block that was not declared.
-    - This function neither parses YAML nor maps ``_`` to ``PENDING`` (that is
-      :func:`load_fya_yaml`'s responsibility). It also does not check whether
-      path segments name real fields; the assembly layer checks them while
-      navigating the block paths.
+    - Path segments use ``[A-Za-z0-9_-]+`` and do not support list indices.
+      Duplicate paths and repeated ``$script`` blocks raise ``FormatError``.
+    - An anonymous body is ``""`` when declared empty and ``None`` when absent.
+    - Markdown ``` and ~~~ fences inside anonymous or named bodies suppress all
+      splitting. Separators and block headers inside a fence are content; an
+      unclosed fence consumes the remainder of the file.
+    - Before accepting a separator after YAML, the prefix is trial-parsed. An
+      incomplete prefix keeps ``---`` in the YAML section for final YAML
+      validation instead of misclassifying it as a body boundary.
+    - A ``$``-prefixed malformed header immediately after ``---`` raises
+      ``FormatError``. Inside a named body, a column-zero header without a
+      separator remains content for backward compatibility.
 
     :param text: Complete source text of the ``.fya`` document.
-    :return: Original YAML text and named block/script bodies.
-    :raises flowing.errors.FormatError: A separator has no valid following
-        header, a named block path is duplicated, or ``$script`` occurs more
-        than once.
+    :return: Original YAML, anonymous body, named blocks, and script text.
+    :raises flowing.errors.FormatError: A malformed separated header, duplicate
+        block path, or repeated ``$script`` block is encountered.
 
     .. rubric:: Example
 
     .. code-block:: python
 
-        raw = split_fya("name: demo\\n---\\n$system_prompt:\\nHello")
-        raw.yaml_text  # "name: demo\\n"
-        raw.blocks     # {"system_prompt": "Hello"}
+        raw = split_fya("description: demo\\n---\\nHello\\n$script:\\npass")
+        raw.body    # "Hello\\n"
+        raw.script  # "pass"
     """
     ...
 

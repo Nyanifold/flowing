@@ -1,0 +1,16 @@
+description: Agent declared with an anonymous body
+---
+# Coding instructions
+
+Keep the fenced lines verbatim:
+
+```markdown
+---
+$not_a_block:
+$script:
+```
+
+The real script starts next.
+$script:
+def helper():
+    return "body-agent"

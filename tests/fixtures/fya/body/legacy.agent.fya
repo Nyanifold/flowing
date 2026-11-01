@@ -1,0 +1,12 @@
+description: Legacy named blocks
+---
+$system_prompt:
+First named block.
+
+```text
+$still_content:
+```
+---
+$script:
+def helper():
+    return "legacy"

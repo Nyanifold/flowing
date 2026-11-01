@@ -140,7 +140,7 @@ class _ToolBuilder:
 
     def prepare(self):
         raw = split_fya(self.path.read_text(encoding="utf-8"))
-        if raw.blocks or raw.script is not None:
+        if raw.blocks or raw.script is not None or raw.body is not None:
             raise FormatError(f"{self.path} contains blocks unsupported by Tool definitions")
         self.fields = load_fya_yaml(raw.yaml_text)
         self.tool_type = self.fields.get("type")
@@ -210,7 +210,7 @@ def _tool_from_fya(path: Path, identity: str, *,
     - ``type`` 缺失或非法 → ``FormatError``；各类型必填字段缺失 →
       ``FormatError`` （``cli`` 缺 ``args`` / ``request`` 缺 ``args`` 由
       构造器的 ``MissingSchemaError`` 承载）；
-    - 具名块与 ``$script`` 不属于 Tool 声明格式。
+    - 匿名正文、具名块与 ``$script`` 不属于 Tool 声明格式。
     """
     builder = _ToolBuilder(path, identity, project_root)
     builder.prepare()

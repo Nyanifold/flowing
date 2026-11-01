@@ -38,15 +38,30 @@ metadata: …                   # 任意静态键值（框架不解释）
 `model:` 等旧字段不存在——模型只走 `model_tag`（0-1）。框架不认识的
 字段落 `_extra`（扩展经 `__getattr__` 读取）。
 
-### 具名块与深层块
+### 匿名正文块、具名块与深层块
 
-- `$system_prompt:` / `$description:` / `$script:` 是常规块（多行原文）；
+- 顶层 YAML 后的 `---` 若后随普通文本，会开始匿名正文块。Agent 把它作为
+  `system_prompt`，Skill 把它作为 `content`，Tool 不允许匿名正文；与对应
+  YAML 字段同时给出实际值会报 `FormatError`：
+
+  ```text
+  description: 编码助手
+  ---
+  你是编码助手。优先阅读相关代码，再给出最小修改。
+  $script:
+  async def setup(self):
+      pass
+  ```
+
+- `$system_prompt:` / `$description:` / `$script:` 是常规具名块（多行原文）；
+  匿名正文后的 `$script:` 可直接开始具名块，也可写成旧式 `---` + `$script:`。
 - **深层块按别名寻址**：`$subagents.greet.args.style.description:` 指向
   greet 条目的覆写体空槽——“列表段按 EntryRef.alias 匹配”，未命中
   报 `FormatError`；
 - 空槽的写法：`style: {}`（显式空补丁）；
-- 布局纪律：`---` 后必须是块头（注释行放不进块间，只能进 YAML 头）；
-  块内原文含 `#` 行会被当作正文。
+- `---` 后紧跟合法块头时始终按旧式具名块分隔；若以 `$` 开头但不是合法
+  块头则报错。匿名正文和具名块内的 Markdown 代码围栏（``` / ~~~）中，
+  `---` 与 `$key:` 都只是正文，未闭合围栏延伸到文件末尾。
 
 ### glob 展开与 as
 

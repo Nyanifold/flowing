@@ -4,12 +4,13 @@
 
 字面管线把文本转换为 :class:`FyaDocument`（或中间的 :class:`RawFya`），
 字段管线再由 :func:`assemble_fields` 按调用方声明的策略装配后端对象。
-:class:`FyaDocument` 分三部分：
+:class:`FyaDocument` 分四部分：
 
 - ``fields``：顶层 YAML 映射（``_`` 已映射为 :data:`flowing.parsable.PENDING`；
   ``entry_fields`` 声明的资源列表已规范化为 ``list[EntryRef]``）；
 - ``blocks``：具名块（``$<点分路径>:``）块体原文，原样持有、不填回——
   填回（merge）属装配层；
+- ``body``：匿名正文块原文；
 - ``script``：``$script`` 块原文。
 
 本模块与资源无关：不内置 "agent" / "tool" / "skill" 等任何关键词；
@@ -18,9 +19,11 @@
 
 .. rubric:: ``.fya`` 词法规则（本模块管辖的全部语法）
 
-- 文件 = 顶层 YAML 段 + 0..n 个块；块分隔符 ``---`` 独占一行；
-  块头为分隔后次行 ``$<点分路径>:`` （路径段为纯标识符，无下标）；
-  块体为到下一个 ``---`` 或 EOF 的原文；
+- 文件 = 顶层 YAML 段 + 可选匿名正文 + 0..n 个具名块；``---`` 后紧跟
+  合法 ``$<点分路径>:`` 时按具名块分隔，完整 YAML 后的其他 ``---``
+  开始匿名正文；匿名正文可直接以 column-0 块头结束后继块；
+- 匿名正文与具名块内的 Markdown 围栏优先于分节：围栏中的 ``---`` 与
+  ``$key:`` 都是内容，未闭合围栏延伸到 EOF；
 - ``$script`` 是保留块名：内容单独取出，不进 ``blocks``；
 - YAML 标量恰为 ``_`` → :data:`~flowing.parsable.PENDING` （递归进嵌套
   dict/list）；``$"_"`` 是普通字符串不受影响；非字符串 YAML 值保持原生
@@ -135,6 +138,9 @@ class RawFya:
     script: str | None
     """``$script`` 块体原文；无则 ``None``。"""
 
+    body: str | None = None
+    """匿名正文块原文；空正文为 ``""``，未声明为 ``None``。"""
+
 
 @dataclass(frozen=True)
 class FyaDocument:
@@ -164,6 +170,9 @@ class FyaDocument:
 
     script: str | None
     """``$script`` 块原文；无则 ``None``。"""
+
+    body: str | None = None
+    """匿名正文块原文，由后端映射为对应语义字段。"""
 
 
 @dataclass(frozen=True)
@@ -290,7 +299,7 @@ def parse_fya(
 
     主管线（顺序不变量）：
 
-    1. :func:`split_fya` 切分为顶层 YAML 文本、具名块、``$script``；
+    1. :func:`split_fya` 切分为顶层 YAML 文本、匿名正文、具名块、``$script``；
     2. :func:`load_fya_yaml` 加载 YAML（``_`` → ``PENDING`` 递归映射）；
     3. 对 ``entry_fields`` 声明的字段调 :func:`normalize_entries`
        规范化资源列表；其余字段原样不动。
@@ -339,7 +348,7 @@ def parse_fya(
             if not isinstance(items, list):
                 raise FormatError(f"resource list field {name!r} must be a YAML list")
             fields[name] = normalize_entries(items, naming=naming)
-    return FyaDocument(fields=fields, blocks=raw.blocks, script=raw.script)
+    return FyaDocument(fields=fields, blocks=raw.blocks, script=raw.script, body=raw.body)
 
 
 # ---------------------------------------------------------------------------
@@ -350,77 +359,174 @@ _BLOCK_HEADER_PATTERN = re.compile(r"^\$([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*):$")
 """块头模式：``$<点分路径>:`` 独占一行；段字符集不含 ``[``，下标段天然失配。"""
 
 
+_FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+"""Markdown 围栏起点：最多三格缩进，反引号或波浪线至少三个。"""
+
+
+def _block_header_at(lines: list[str], index: int) -> str | None:
+    if index >= len(lines):
+        return None
+    match = _BLOCK_HEADER_PATTERN.match(lines[index].rstrip("\r\n"))
+    return match.group(1) if match is not None else None
+
+
+def _separated_header_at(lines: list[str], index: int) -> str | None:
+    header = _block_header_at(lines, index)
+    if header is None and index < len(lines):
+        source = lines[index].rstrip("\r\n")
+        if source.startswith("$"):
+            raise FormatError(
+                f"invalid block header (line {index + 1}): {source!r}"
+                " — must be $<dotted path>: (segment charset [A-Za-z0-9_-], no index segments)")
+    return header
+
+
+def _yaml_prefix_complete(text: str) -> bool:
+    """前缀能否构成完整 YAML 文档；跨行标量中的 ``---`` 不作分隔。"""
+    try:
+        YAML(typ="safe").load(text)
+    except YAMLError:
+        return False
+    return True
+
+
+def _fence_start(line: str) -> tuple[str, int] | None:
+    match = _FENCE_PATTERN.match(line)
+    if match is None:
+        return None
+    marker = match.group(1)
+    return marker[0], len(marker)
+
+
+def _fence_end(line: str, fence: tuple[str, int]) -> bool:
+    char, minimum = fence
+    stripped = line.rstrip("\r\n").strip()
+    return (len(stripped) >= minimum and set(stripped) == {char})
+
+
 def split_fya(text: str) -> RawFya:
-    """``.fya`` 文本 → 顶层 YAML 文本 + 具名块 + ``$script``。
+    """``.fya`` 文本 → 顶层 YAML、匿名正文、具名块与 ``$script``。
 
     .. rubric:: 功能介绍
 
-    纯文本切分，不触碰 YAML 语义。规则：
-
-    - 第一个 ``---`` 独占一行之前的全部内容为顶层 YAML 段；文件以
-      ``---`` 开头则 YAML 段为空；
-    - 每个块：``---`` 独占一行，次行必须是块头 ``$<点分路径>:``，
-      块体为块头行之后到下一个 ``---`` 或 EOF 的原文（不去缩进、
-      不去尾部换行——内容整形由消费方决定）；
-    - 块路径：``$`` 后点分标识符序列，段字符集 ``[A-Za-z0-9_-]+``；
-      不允许 ``[n]`` 下标段（列表一律按别名寻址，见装配层导航规则）；
-    - ``$script`` 保留：其块体进 :attr:`RawFya.script`，不进
-      ``blocks``。
+    切分器按 YAML、匿名正文和具名块三种上下文工作。``---`` 独占一行且
+    次行是合法 ``$<点分路径>:`` 时，始终沿用旧式具名块分隔语法；在完整
+    顶层 YAML 后出现的其他 ``---`` 开始匿名正文。匿名正文可用 column-0
+    块头直接结束后继具名块，也可继续使用 ``--- + 块头`` 的旧式写法。
 
     .. rubric:: 行为要点
 
-    - 块路径重复（含大小写差异视为不同 key——不做归一化，笔误由装配层
-      未命中报错暴露）→ :class:`FormatError`；``$script`` 出现多次 →
-      :class:`FormatError`。
-    - 块头不合法（``---`` 后次行不匹配 ``$...:`` 形式、路径含空段或
-      非法字符、含 ``[``）→ :class:`FormatError`。
-    - 块体允许为空串（如 ``$field:`` 后无内容）——空串也是“值”，
-      与“未声明”不同。
-    - 本函数不解析 YAML、不识别 ``_`` （那是 :func:`load_fya_yaml` 的
-      职责）；不校验路径段对应的字段是否真实存在（装配层导航时才检查）。
+    - 块路径字符集为 ``[A-Za-z0-9_-]+``，不支持 ``[n]`` 下标段；路径重复
+      或 ``$script`` 重复 → :class:`FormatError`。
+    - 匿名正文至多一个，原文进 :attr:`RawFya.body`；分隔符后没有内容时
+      为空串，未声明时为 ``None``。匿名正文中的普通 ``---`` 归正文。
+    - 匿名正文与具名块体内识别 Markdown 代码围栏：``` / ~~~ 至少三个字符，
+      可带 info string；闭围栏字符相同且长度不短于开围栏。围栏内的
+      ``---``、``$key:`` 与 ``$script:`` 全是内容，未闭合围栏延伸到 EOF。
+    - 顶层 YAML 的候选分隔符先经 YAML 加载器试解析前缀；前缀不完整时
+      ``---`` 属 YAML 内容，因此跨行流标量不会误切分。
+    - 具名块中的 column-0 ``$key:`` 不单独开块，保持旧语料语义；其后继块
+      仍由 ``--- + 块头`` 引出。
+    - 块体保留原文；``$script`` 单独进 :attr:`RawFya.script`。
 
     .. rubric:: 使用示例
 
     .. code-block:: python
 
-        raw = split_fya("a: 1\\n---\\n$system_prompt:\\n你好")
-        # raw.yaml_text == "a: 1\\n"
-        # raw.blocks == {"system_prompt": "你好"}
+        raw = split_fya("description: demo\\n---\\n你好，Agent。\\n$script:\\npass")
+        # raw.body == "你好，Agent。\\n"
+        # raw.script == "pass"
 
     :param text: ``.fya`` 文件全文。
-    :return: :class:`RawFya` （YAML 段原文 / 具名块 / ``$script``）。
-    :raises flowing.errors.FormatError: 块分隔后缺块头、块头非法、块路径
-        重复或 ``$script`` 重复。
+    :return: :class:`RawFya` （YAML 段原文 / 匿名正文 / 具名块 / ``$script``）。
+    :raises flowing.errors.FormatError: 块路径重复或 ``$script`` 重复。
 
     .. seealso:: :func:`load_fya_yaml` —— 紧接着的 YAML 加载层。
     """
     lines = text.splitlines(keepends=True)
-    sep = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == "---"]
-    yaml_text = "".join(lines[: sep[0]]) if sep else text
+    yaml_text = text
     blocks: dict[str, str] = {}
+    body: str | None = None
     script: str | None = None
-    for idx, sep_i in enumerate(sep):
-        body_start = sep_i + 2   # 块头行之后
-        if sep_i + 1 >= len(lines):
-            raise FormatError(f"block header missing after the --- separator (line {sep_i + 1})")
-        header = lines[sep_i + 1].rstrip("\r\n")
-        m = _BLOCK_HEADER_PATTERN.match(header)
-        if m is None:
-            raise FormatError(
-                f"invalid block header (line {sep_i + 2}): {header!r}"
-                " — must be $<dotted path>: (segment charset [A-Za-z0-9_-], no index segments)")
-        path = m.group(1)
-        body_end = sep[idx + 1] if idx + 1 < len(sep) else len(lines)
-        body = "".join(lines[body_start:body_end])   # 原文保留（不去缩进/尾部换行）
-        if path == "script":
+    current_kind: str | None = None
+    current_path: str | None = None
+    parts: list[str] = []
+    fence: tuple[str, int] | None = None
+
+    def close_current():
+        nonlocal body, script
+        content = "".join(parts)
+        if current_kind == "body":
+            body = content
+        elif current_path == "script":
             if script is not None:
                 raise FormatError("the $script block appears more than once")
-            script = body
-        else:
-            if path in blocks:
-                raise FormatError(f"duplicate block path: ${path}:")
-            blocks[path] = body
-    return RawFya(yaml_text=yaml_text, blocks=blocks, script=script)
+            script = content
+        elif current_path is not None:
+            if current_path in blocks:
+                raise FormatError(f"duplicate block path: ${current_path}:")
+            blocks[current_path] = content
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if current_kind is None:
+            if line.rstrip("\r\n") == "---":
+                prefix = "".join(lines[:index])
+                if _yaml_prefix_complete(prefix):
+                    header = _separated_header_at(lines, index + 1)
+                    yaml_text = prefix
+                    parts = []
+                    if header is None:
+                        current_kind = "body"
+                        current_path = None
+                        index += 1
+                    else:
+                        current_kind = "block"
+                        current_path = header
+                        index += 2
+                    continue
+            index += 1
+            continue
+
+        if fence is not None:
+            parts.append(line)
+            if _fence_end(line, fence):
+                fence = None
+            index += 1
+            continue
+
+        if line.rstrip("\r\n") == "---":
+            header = _block_header_at(lines, index + 1)
+            if header is not None:
+                close_current()
+                current_kind = "block"
+                current_path = header
+                parts = []
+                index += 2
+                continue
+            if index + 1 < len(lines) and lines[index + 1].startswith("$"):
+                close_current()
+                _separated_header_at(lines, index + 1)
+
+        if current_kind == "body":
+            header = _block_header_at(lines, index)
+            if header is not None:
+                close_current()
+                current_kind = "block"
+                current_path = header
+                parts = []
+                index += 1
+                continue
+
+        marker = _fence_start(line)
+        if marker is not None:
+            fence = marker
+        parts.append(line)
+        index += 1
+
+    close_current()
+    return RawFya(yaml_text=yaml_text, blocks=blocks, body=body, script=script)
 
 
 # ---------------------------------------------------------------------------

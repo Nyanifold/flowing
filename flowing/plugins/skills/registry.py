@@ -484,8 +484,9 @@ def _parse_skill_fya(path: Path, identity: str) -> Skill:
 
     ``args:`` 块经 ``expand_args_schema`` 归一化为 JSON Schema properties
     （值为 ``_``/PENDING 的参数归一为 ``{}``——any 类型、无默认值、必填，
-    覆盖义务原样保留）；具名块（``$script`` 以外）不支持——Skill 正文经
-    ``content`` 字段声明，写具名块几乎必为笔误，fail-fast。
+    覆盖义务原样保留）；匿名正文块或 ``content`` 字段提供 Skill 正文，
+    两者同时给出实际值 → ``FormatError``；具名块（``$script`` 以外）不
+    支持，写具名块几乎必为笔误，fail-fast。
     """
     raw = split_fya(path.read_text(encoding="utf-8"))
     if raw.blocks:
@@ -493,6 +494,11 @@ def _parse_skill_fya(path: Path, identity: str) -> Skill:
             f"{path} contains named blocks unsupported by Skill definitions: {sorted(raw.blocks)}"
             " (Skill body is declared via the content field; $script is only for defining on_load)")
     fields = load_fya_yaml(raw.yaml_text)
+    if raw.body is not None:
+        current_content = fields.get("content", PENDING)
+        if current_content is not PENDING and current_content is not None:
+            raise FormatError(f"{path} declares both content and an anonymous body block")
+        fields["content"] = raw.body.rstrip("\r\n")
     builder = _SkillBuilder(path, identity)
     assemble_fields(fields, builder, specs=_SKILL_FYA_SPECS)
     builder.load_on_load(raw.script)

@@ -548,6 +548,12 @@ class _AgentBuilder:
                     source_dir=self.fya_path.parent, project_root=self.root,
                     glob_accept=glob_accept[field_name])
         _merge_named_blocks(fields, self.doc.blocks)
+        if self.doc.body is not None:
+            current_prompt = fields.get("system_prompt", PENDING)
+            if current_prompt is not PENDING and current_prompt is not None:
+                raise FormatError(
+                    f"{self.fya_path} declares both system_prompt and an anonymous body block")
+            fields["system_prompt"] = self.doc.body.rstrip("\r\n")
         self.identity = infer_name(self.fya_path, naming=_agent_naming())
         self.class_name = kebab_to_pascal(self.identity)
         if not self.class_name.endswith("Agent"):
@@ -608,8 +614,9 @@ def _build(fya_path: Path, *,
     - 字面层：``parse_fya`` （不带 ``entry_fields``——glob 条目过不了
       ``normalize_entries``，资源列表由本层先经 ``_expand_glob_entries``
       分流展开，展开产物即 ``list[EntryRef]``）；
-    - 装配：具名块填回（``_merge_named_blocks`` 四条导航规则）、``name``
-      一致性断言、``class_name`` 推断（kebab→Pascal + 保证 ``Agent``
+    - 装配：匿名正文映射为 ``system_prompt``（与实际字段声明冲突时报错，
+      PENDING 槽可填回）、具名块填回（``_merge_named_blocks`` 四条导航
+      规则）、``name`` 一致性断言、``class_name`` 推断（kebab→Pascal + 保证 ``Agent``
       结尾的后缀策略）、``args`` 经 ``expand_args_schema`` 归一化
       （桥接为 ``args_model`` 发生在产物 import 期的
       ``schema_to_model`` 调用——声明即模型）；缺省从 ``$script``
@@ -797,14 +804,14 @@ def _fya_hash(doc: FyaDocument) -> str:
     """``fya_hash``：解析结构口径——``repr`` 规范化后的
     ``FyaDocument`` （注释/空行不进解析产物，天然不影响 hash）。
 
-    块体与 ``$script`` 原文在 hash 前剥尾部换行——与发射侧口径一致
-    （块体以 ``---`` / EOF 收尾必带行尾换行，属容器格式而非内容；
-    文件末尾增删空行不应触发重编译）。
+    匿名正文、具名块体与 ``$script`` 原文在 hash 前剥尾部换行——与
+    发射侧口径一致（文件末尾增删空行不应触发重编译）。
     """
     blocks = {k: v.rstrip("\r\n") for k, v in doc.blocks.items()}
     script = doc.script.rstrip("\r\n") if doc.script is not None else None
+    body = doc.body.rstrip("\r\n") if doc.body is not None else None
     payload = ("FyaDocument", _normalize_for_hash(doc.fields),
-               _normalize_for_hash(blocks), script)
+               _normalize_for_hash(blocks), script, body)
     return "sha256:" + hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
 
 
