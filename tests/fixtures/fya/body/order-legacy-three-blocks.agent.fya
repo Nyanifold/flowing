@@ -1,0 +1,11 @@
+description: Legacy YAML description
+---
+$system_prompt:
+Legacy prompt.
+---
+$model_tag:
+fast
+---
+$script:
+def helper():
+    return "legacy-three-blocks"

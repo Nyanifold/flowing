@@ -1,0 +1,12 @@
+---
+$system_prompt:
+Named prompt first.
+---
+This separator and text stay in the prompt.
+---
+$description:
+Named description after plain content.
+---
+$script:
+def helper():
+    return "named-plain-named"

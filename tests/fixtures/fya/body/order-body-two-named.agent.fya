@@ -1,0 +1,11 @@
+---
+Body first.
+$description:
+Named description second.
+---
+$model_tag:
+fast
+---
+$script:
+def helper():
+    return "body-two-named"

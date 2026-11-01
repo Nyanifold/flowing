@@ -1,0 +1,10 @@
+---
+Body first.
+$description:
+Named description.
+---
+Plain separator and text remain in the named block.
+---
+$script:
+def helper():
+    return "body-named-plain-script"

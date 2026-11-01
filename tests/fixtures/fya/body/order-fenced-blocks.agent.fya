@@ -1,0 +1,16 @@
+---
+Body with a fence.
+```md
+---
+$body_fake:
+```
+$description:
+Named block with another fence.
+~~~md
+$named_fake:
+---
+~~~
+---
+$script:
+def helper():
+    return "fenced-blocks"
