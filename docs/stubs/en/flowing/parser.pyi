@@ -5,7 +5,7 @@ intermediate :class:`RawFya`). The field pipeline uses :func:`assemble_fields`
 to apply caller-declared policies to a backend assembly object. A
 :class:`FyaDocument` has four parts:
 
-* ``fields`` is the top-level YAML mapping. Scalar ``_`` values have become
+* ``fields`` combines the YAML mapping sections. Scalar ``_`` values have become
   :data:`flowing.parsable.PENDING`, and resource-list fields named by
   ``entry_fields`` have become ``list[EntryRef]``.
 * ``blocks`` maps each named block's dotted path to its original body; the
@@ -22,15 +22,20 @@ entries need an inferred alias.
 
 .. rubric:: Lexical rules
 
-* A document contains top-level YAML, an optional anonymous body, and zero or
-  more named blocks. A ``---`` immediately followed by a valid
-  ``$<dotted.path>:`` starts a named block; another ``---`` after complete YAML
-  starts the anonymous body. Only ``---`` plus a valid header starts a named block.
-* Markdown fences inside anonymous and named bodies take precedence over
-  splitting: ``---`` and ``$key:`` inside a fence are content, and an unclosed
-  fence extends to end of file.
-* ``$script`` is reserved. Its body is returned in ``script`` and is not
-  included in ``blocks``.
+* A document contains YAML sections, an optional anonymous body, and named
+  blocks, separated by column-zero lines containing exactly ``---``. An
+  initial ``---`` is allowed. A valid ``$<dotted.path>:`` header takes
+  precedence; other following sections that parse as YAML mappings contribute
+  configuration. Mapping sections are combined, with duplicate top-level
+  fields rejected.
+* Column-zero fences inside anonymous and ordinary named bodies take
+  precedence over splitting. Opening fence info strings cannot contain
+  backticks. Closing fences only discard trailing whitespace and must use
+  the same marker character at least as many times. An unclosed fence
+  extends to end of file.
+* ``$script`` contains Python. Separators inside strings, brackets, and
+  continuations remain script content. The complete script is validated as
+  an AST and returned in ``script``, separately from ``blocks``.
 * A YAML scalar whose string value is exactly ``_`` maps recursively to
   :data:`flowing.parsable.PENDING`. Other strings, such as ``$"_"``, remain
   unchanged, and non-string YAML values retain their native types. Wrapping
@@ -138,7 +143,8 @@ class RawFya:
     """
 
     yaml_text: str
-    """Original top-level YAML text, or an empty string if there is none."""
+    """YAML sections in source order, joined with ``---`` as a document stream;
+    an empty string when no YAML text is present."""
     blocks: dict[str, str]
     """Named block paths and their original bodies, excluding ``$script``."""
     script: str | None
@@ -150,7 +156,8 @@ class RawFya:
 class FyaDocument:
     """Literal parse result returned by :func:`parse_fya`, before assembly.
 
-    This declaration is normalized but not evaluated or merged. In ``fields``,
+    Fields are combined and normalized but not evaluated; named blocks have
+    not been inserted. In ``fields``,
     ``_`` has become :data:`flowing.parsable.PENDING`, and fields designated as
     resource lists have become ``list[EntryRef]``. ``blocks`` retains the
     original text until the assembly layer fills it in; ``script`` is waiting
@@ -164,7 +171,7 @@ class FyaDocument:
     """
 
     fields: dict[str, Any]
-    """Top-level YAML fields, with ``_`` mapped to ``PENDING`` and selected
+    """Combined YAML fields, with ``_`` mapped to ``PENDING`` and selected
     resource-list fields normalized to ``list[EntryRef]``."""
     blocks: dict[str, str]
     """Named block paths and their original bodies; no block has been merged into ``fields``."""
@@ -222,10 +229,14 @@ def parse_fya(
     """Parse a complete ``.fya`` document and normalize selected list fields.
 
     Parsing proceeds in three steps: :func:`split_fya` separates the YAML,
-    anonymous body, named blocks, and script; :func:`load_fya_yaml` loads the
-    YAML and maps ``_`` values to ``PENDING``; then fields named in
+    anonymous body, named blocks, and script; :func:`load_fya_yaml` combines
+    YAML mappings and maps ``_`` values to ``PENDING``; then fields named in
     ``entry_fields`` are converted to lists of :class:`EntryRef`. Other YAML
     fields are left unchanged. Named blocks remain separate for assembly.
+
+    Mapping sections are combined in source order. Duplicate top-level fields
+    raise ``FormatError`` even when the values are equal or one is ``PENDING``;
+    nested mappings are not merged across sections.
 
     :param text: Complete source text of the ``.fya`` document.
     :param entry_fields: Names of fields whose list entries should be
@@ -236,8 +247,8 @@ def parse_fya(
     :return: Parsed document containing fields, an anonymous body, named blocks,
         and script text.
     :raises flowing.errors.FormatError: The document has invalid block syntax,
-        invalid YAML, a non-mapping top-level value, or a selected resource
-        field that is not a list.
+        invalid YAML or Python, duplicate YAML fields, a non-mapping top-level
+        value, or a selected resource field that is not a list.
 
     .. rubric:: Example
 
@@ -260,33 +271,40 @@ def parse_fya(
 
 
 def split_fya(text: str) -> RawFya:
-    """Separate top-level YAML, an anonymous body, named blocks, and ``$script``.
+    """Separate a YAML document stream, anonymous body, named blocks, and Python script.
 
-    A ``---`` immediately followed by a valid ``$<dotted.path>:`` always uses
-    the legacy named-block form. Any other ``---`` after complete top-level YAML
-    starts one anonymous body. Only a later ``---`` plus a valid block header
-    ends it and starts a named block. A bare ``$key:`` inside the body remains
-    content, as are ordinary separators without a valid following header.
+    Text before the first separator is YAML and may be empty. A column-zero
+    line containing exactly ``---`` followed immediately by a valid
+    ``$<dotted.path>:`` starts a named block. Other following sections are
+    configuration when they parse completely as YAML mappings, or text
+    otherwise. Multiple YAML sections may appear before or after text and
+    scripts; :func:`load_fya_yaml` combines their mappings.
 
     .. rubric:: Behavior notes
 
     - Path segments use ``[A-Za-z0-9_-]+`` and do not support list indices.
       Duplicate paths and repeated ``$script`` blocks raise ``FormatError``.
-    - An anonymous body is ``""`` when declared empty and ``None`` when absent.
-    - Markdown ``` and ~~~ fences inside anonymous or named bodies suppress all
-      splitting. Separators and block headers inside a fence are content; an
-      unclosed fence consumes the remainder of the file.
-    - Before accepting a separator after YAML, the prefix is trial-parsed. An
-      incomplete prefix keeps ``---`` in the YAML section for final YAML
-      validation instead of misclassifying it as a body boundary.
-    - A ``$``-prefixed malformed header immediately after ``---`` raises
-      ``FormatError``. Inside a named body, a column-zero header without a
-      separator remains content for backward compatibility.
+    - At most one anonymous body is allowed: ``""`` when empty, ``None`` when
+      absent. Plain following text and its separator stay in the current text
+      block. A second separate anonymous body raises ``FormatError``.
+    - Opening text fences require at least three backticks or tildes at column
+      zero. Their info strings may include symbols such as ``c++`` but no
+      backticks. Closing fences discard only trailing whitespace and must
+      start at column zero with the same character and at least the opening
+      length. Fences suppress splitting; unclosed fences extend to EOF.
+    - Column-zero separators always divide YAML sections; indented lines are
+      left to YAML. A plain YAML string is not sufficient to classify text as
+      configuration.
+    - Python tokenization protects strings, brackets, and continuations inside
+      ``$script``. The complete script is AST-validated without execution;
+      Markdown fences do not affect Python script boundaries.
+    - A bare ``$key:`` in ordinary text does not start a block. A malformed
+      ``$``-prefixed header immediately after a separator raises ``FormatError``.
 
     :param text: Complete source text of the ``.fya`` document.
-    :return: Original YAML, anonymous body, named blocks, and script text.
+    :return: YAML document stream, anonymous body, named blocks, and script text.
     :raises flowing.errors.FormatError: A malformed separated header, duplicate
-        block path, or repeated ``$script`` block is encountered.
+        block, or invalid Python script is encountered.
 
     .. rubric:: Example
 
@@ -300,12 +318,16 @@ def split_fya(text: str) -> RawFya:
 
 
 def load_fya_yaml(text: str) -> dict[str, Any]:
-    """Load a top-level YAML mapping and recursively map the scalar ``_`` to ``PENDING``.
+    """Combine YAML document mappings and recursively map the scalar ``_`` to ``PENDING``.
 
-    This loader is shared by the top-level section of ``.fya`` documents and
+    This loader is shared by the configuration sections of ``.fya`` documents and
     skill ``.md`` front matter, so the ``_`` to ``PENDING`` mapping has one
     implementation across the framework.
 
+    - Multiple ``---``-separated YAML documents are accepted. Empty documents
+      are skipped and mappings are combined in source order. Duplicate
+      top-level fields raise ``FormatError``; values are never overwritten
+      and nested mappings are not merged across documents.
     - A YAML scalar whose string value is exactly ``"_"`` becomes
       :data:`flowing.parsable.PENDING`, recursively inside mappings and lists.
       Other strings, including ``$"_"``, remain unchanged.
@@ -315,17 +337,18 @@ def load_fya_yaml(text: str) -> dict[str, Any]:
     - Non-string YAML values keep their native types. Wrapping values in
       ``Parsable`` is an assembly-layer responsibility.
     - Empty text produces an empty mapping. A top-level scalar or list raises
-      ``FormatError`` with the first non-comment, non-empty line number. YAML
+      ``FormatError`` identifying the document and the stream's first non-comment,
+      non-empty line number. YAML
       syntax errors are also wrapped in ``FormatError`` with the parser's line
       information.
 
     The loader does not expand environment variables or resolve ``$`` file
     references; those belong to Parsable evaluation.
 
-    :param text: YAML text from an ``.fya`` declaration or compatible front matter.
-    :return: The loaded mapping.
-    :raises flowing.errors.FormatError: YAML syntax is invalid or the top-level
-        YAML value is not a mapping. Syntax errors retain the YAML parser's
+    :param text: A single YAML document or a YAML document stream.
+    :return: The combined mapping.
+    :raises flowing.errors.FormatError: YAML syntax is invalid, top-level fields
+        repeat, or a top-level value is not a mapping. Syntax errors retain the YAML parser's
         line information in the wrapped error.
 
     .. rubric:: Example

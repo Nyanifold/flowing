@@ -1,0 +1,15 @@
+---
+description: Skill with multiple YAML sections
+---
+# Instructions
+Review the supplied text.
+---
+$script:
+FENCE = """
+```python
+"""
+
+def on_load(self, agent, args):
+    return "loaded"
+---
+args: {text: str}

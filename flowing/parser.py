@@ -6,7 +6,7 @@
 字段管线再由 :func:`assemble_fields` 按调用方声明的策略装配后端对象。
 :class:`FyaDocument` 分四部分：
 
-- ``fields``：顶层 YAML 映射（``_`` 已映射为 :data:`flowing.parsable.PENDING`；
+- ``fields``：各 YAML 段合并后的映射（``_`` 已映射为 :data:`flowing.parsable.PENDING`；
   ``entry_fields`` 声明的资源列表已规范化为 ``list[EntryRef]``）；
 - ``blocks``：具名块（``$<点分路径>:``）块体原文，原样持有、不填回——
   填回（merge）属装配层；
@@ -19,12 +19,15 @@
 
 .. rubric:: ``.fya`` 词法规则（本模块管辖的全部语法）
 
-- 文件 = 顶层 YAML 段 + 可选匿名正文 + 0..n 个具名块；``---`` 后紧跟
-  合法 ``$<点分路径>:`` 时按具名块分隔，完整 YAML 后的其他 ``---``
-  开始匿名正文；匿名正文只以 ``--- + 块头`` 结束后继具名块；
-- 匿名正文与具名块内的 Markdown 围栏优先于分节：围栏中的 ``---`` 与
-  ``$key:`` 都是内容，未闭合围栏延伸到 EOF；
-- ``$script`` 是保留块名：内容单独取出，不进 ``blocks``；
+- 文件由 YAML 段、可选匿名正文与具名块组成，顶头且独占一行的 ``---``
+  是候选分隔符；文件可由 ``---`` 开头。具名块按合法 ``$<点分路径>:``
+  块头识别，其余后继段解析为映射时作为 YAML 配置；多个配置段合并到
+  ``fields``，重复顶层字段报错；
+- 匿名正文与普通具名块中的顶头围栏优先于分节：开围栏后的信息串不得
+  含反引号；闭围栏只去右侧空白，标记字符相同且长度不短于开围栏。
+  围栏内的分隔线与块头都是内容，未闭合围栏延伸到 EOF；
+- ``$script`` 是 Python 脚本：字符串、括号和续行中的分隔线归脚本，
+  完整块经 AST 语法校验；原文单独取出，不进 ``blocks``；
 - YAML 标量恰为 ``_`` → :data:`~flowing.parsable.PENDING` （递归进嵌套
   dict/list）；``$"_"`` 是普通字符串不受影响；非字符串 YAML 值保持原生
   类型（``Parsable`` 包装是装配层职责）。
@@ -46,12 +49,16 @@
 
 from __future__ import annotations   # 注解延迟求值：配合 TYPE_CHECKING 破注解级循环边
 
+import ast
+import io
 import re
+import tokenize
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Mapping
 
 from ruamel.yaml import YAML   # 全项目统一 ruamel（与 flowing.model 同库）
 from ruamel.yaml.error import YAMLError
+from ruamel.yaml.nodes import MappingNode
 
 from flowing.errors import FormatError, MissingFieldError, NameMismatchError
 from flowing.parsable import PENDING
@@ -130,7 +137,7 @@ class RawFya:
     """
 
     yaml_text: str
-    """顶层 YAML 段原文（可能为空串）。"""
+    """各 YAML 段按文件顺序组成的文档流（以 ``---`` 连接；可能为空串）。"""
 
     blocks: dict[str, str]
     """具名块路径 → 块体原文（不含 ``$script``）。"""
@@ -148,7 +155,7 @@ class FyaDocument:
 
     .. rubric:: 功能介绍
 
-    “已规范化、未求值、未合并”的声明文档：``fields`` 中 ``_`` 已是
+    “字段已汇总、具名块未填回、未求值”的声明文档：``fields`` 中 ``_`` 已是
     :data:`~flowing.parsable.PENDING`、声明为资源列表的字段已是
     ``list[EntryRef]``；``blocks`` 原样持有等待装配层填回；``script``
     等待装配层编译为类体方法。
@@ -162,7 +169,7 @@ class FyaDocument:
     """
 
     fields: dict[str, Any]
-    """顶层 YAML（``_`` → ``PENDING`` 已映射；``entry_fields`` 列表
+    """各 YAML 段合并的字段（``_`` → ``PENDING`` 已映射；``entry_fields`` 列表
     已规范化为 ``list[EntryRef]``）。"""
 
     blocks: dict[str, str]
@@ -299,13 +306,12 @@ def parse_fya(
 
     主管线（顺序不变量）：
 
-    1. :func:`split_fya` 切分为顶层 YAML 文本、匿名正文、具名块、``$script``；
-    2. :func:`load_fya_yaml` 加载 YAML（``_`` → ``PENDING`` 递归映射）；
+    1. :func:`split_fya` 提取 YAML 文档流、匿名正文、具名块、``$script``；
+    2. :func:`load_fya_yaml` 合并各 YAML 映射（``_`` → ``PENDING`` 递归映射）；
     3. 对 ``entry_fields`` 声明的字段调 :func:`normalize_entries`
        规范化资源列表；其余字段原样不动。
 
-    不 merge：具名块填回（含深层导航、PENDING 替换规则）是装配层
-    职责。
+    具名块填回（含深层导航、PENDING 替换规则）是装配层职责。
 
     .. rubric:: 使用示例
 
@@ -321,6 +327,8 @@ def parse_fya(
 
     .. rubric:: 行为要点
 
+    - 各 YAML 段按文件顺序合并，重复顶层字段 → :class:`FormatError`，
+      包括值相同或其中一个值为 ``PENDING`` 的情况；嵌套映射不跨段合并。
     - ``entry_fields`` 中声明但文件里不存在的字段：不报错（缺省视为
       无声明——字段缺失语义由装配层按“必填 / 可选”各自决定）。
     - 声明字段的值不是列表 → :class:`FormatError` （资源列表必须是
@@ -359,8 +367,8 @@ _BLOCK_HEADER_PATTERN = re.compile(r"^\$([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*):$")
 """块头模式：``$<点分路径>:`` 独占一行；段字符集不含 ``[``，下标段天然失配。"""
 
 
-_FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-"""Markdown 围栏起点：最多三格缩进，反引号或波浪线至少三个。"""
+_FENCE_PATTERN = re.compile(r"^(`{3,}|~{3,})([^\r\n]*)")
+"""顶头围栏：反引号或波浪线至少三个，后接信息串。"""
 
 
 def _block_header_at(lines: list[str], index: int) -> str | None:
@@ -381,13 +389,12 @@ def _separated_header_at(lines: list[str], index: int) -> str | None:
     return header
 
 
-def _yaml_prefix_complete(text: str) -> bool:
-    """前缀能否构成完整 YAML 文档；跨行标量中的 ``---`` 不作分隔。"""
+def _is_yaml_mapping(text: str) -> bool:
+    """按节点类型识别配置段，重复键等构造错误留给 YAML 加载层。"""
     try:
-        YAML(typ="safe").load(text)
+        return isinstance(YAML(typ="safe").compose(text), MappingNode)
     except YAMLError:
         return False
-    return True
 
 
 def _fence_start(line: str) -> tuple[str, int] | None:
@@ -395,38 +402,103 @@ def _fence_start(line: str) -> tuple[str, int] | None:
     if match is None:
         return None
     marker = match.group(1)
+    if "`" in match.group(2):
+        return None
     return marker[0], len(marker)
 
 
 def _fence_end(line: str, fence: tuple[str, int]) -> bool:
     char, minimum = fence
-    stripped = line.rstrip("\r\n").strip()
+    stripped = line.rstrip()
     return (len(stripped) >= minimum and set(stripped) == {char})
 
 
+def _next_separator(lines: list[str], start: int) -> int:
+    """YAML 段按顶头且独占一行的分隔符切分。"""
+    return next((i for i in range(start, len(lines))
+                 if lines[i].rstrip("\r\n") == "---"), len(lines))
+
+
+def _text_section_end(lines: list[str], start: int) -> int:
+    """文本段的围栏内保留分隔符，未闭合围栏延伸到 EOF。"""
+    fence = None
+    for index in range(start, len(lines)):
+        line = lines[index]
+        if fence is not None:
+            if _fence_end(line, fence):
+                fence = None
+        elif line.rstrip("\r\n") == "---":
+            return index
+        else:
+            fence = _fence_start(line)
+    return len(lines)
+
+
+def _script_section_end(lines: list[str], start: int) -> int:
+    """用 Python token 定位脚本边界，再以 AST 校验完整脚本。"""
+    end = len(lines)
+    depth = 0
+    statement_start = True
+    tokens = tokenize.generate_tokens(io.StringIO("".join(lines[start:])).readline)
+    try:
+        for token in tokens:
+            index = start + token.start[0] - 1
+            if (token.type == tokenize.OP and token.string == "-"
+                    and token.start[1] == 0 and depth == 0 and statement_start
+                    and lines[index].rstrip("\r\n") == "---"):
+                end = index
+                break
+            if token.type == tokenize.OP:
+                if token.string in ("(", "[", "{"):
+                    depth += 1
+                elif token.string in (")", "]", "}"):
+                    depth -= 1
+            if token.type == tokenize.NEWLINE:
+                statement_start = True
+            elif token.type not in (
+                tokenize.NL, tokenize.INDENT, tokenize.DEDENT,
+                tokenize.COMMENT, tokenize.ENDMARKER,
+            ):
+                statement_start = False
+    except (tokenize.TokenError, SyntaxError):
+        # 未闭合字符串、括号及缩进错误交由 AST 统一诊断，不把半段代码
+        # 当作可执行脚本，也不通过 SyntaxError 猜测分节边界。
+        pass
+    script = "".join(lines[start:end])
+    try:
+        ast.parse(script, filename="<fya $script>")
+    except SyntaxError as exc:
+        line = start + (exc.lineno or 1)
+        raise FormatError(f"invalid Python in $script (line {line}): {exc.msg}") from exc
+    return end
+
+
 def split_fya(text: str) -> RawFya:
-    """``.fya`` 文本 → 顶层 YAML、匿名正文、具名块与 ``$script``。
+    """``.fya`` 文本 → YAML 文档流、匿名正文、具名块与 Python 脚本。
 
     .. rubric:: 功能介绍
 
-    切分器按 YAML、匿名正文和具名块三种上下文工作。``---`` 独占一行且
-    次行是合法 ``$<点分路径>:`` 时，始终沿用旧式具名块分隔语法；在完整
-    顶层 YAML 后出现的其他 ``---`` 开始匿名正文。匿名正文只由下一个
-    ``--- + 合法块头`` 结束后继具名块；裸 ``$key:`` 始终是正文。
+    文件首个分隔符之前是 YAML 段，可为空。顶头且独占一行的 ``---``
+    后紧跟合法 ``$<点分路径>:`` 时开启具名块；没有具名块头的后继段，
+    完整解析为 YAML 映射时归入配置文档流，否则作为文本。多个 YAML 段
+    可位于文本或脚本前后，交由 :func:`load_fya_yaml` 合并。
 
     .. rubric:: 行为要点
 
     - 块路径字符集为 ``[A-Za-z0-9_-]+``，不支持 ``[n]`` 下标段；路径重复
       或 ``$script`` 重复 → :class:`FormatError`。
-    - 匿名正文至多一个，原文进 :attr:`RawFya.body`；分隔符后没有内容时
-      为空串，未声明时为 ``None``。匿名正文中的普通 ``---`` 归正文。
-    - 匿名正文与具名块体内识别 Markdown 代码围栏：``` / ~~~ 至少三个字符，
-      可带 info string；闭围栏字符相同且长度不短于开围栏。围栏内的
-      ``---``、``$key:`` 与 ``$script:`` 全是内容，未闭合围栏延伸到 EOF。
-    - 顶层 YAML 的候选分隔符先经 YAML 加载器试解析前缀；前缀不完整时
-      ``---`` 属 YAML 内容，因此跨行流标量不会误切分。
-    - 匿名正文与具名块中的裸 ``$key:`` 都不单独开块；后继具名块只能由
-      ``--- + 块头`` 引出。
+    - 匿名正文至多一个，原文进 :attr:`RawFya.body`；声明为空时为 ``""``，
+      未声明时为 ``None``。普通文本后继段与原分隔线保留在当前文本块；
+      被 YAML 或具名块隔开的第二个匿名正文 → :class:`FormatError`。
+    - 文本中的开围栏必须顶头，由至少三个反引号或波浪线开始，后续信息串
+      不得含反引号，可含 ``c++`` 等符号。闭围栏仅删除右侧空白，须顶头、
+      字符相同且长度不少于开围栏。围栏内不分节，未闭合时延伸到 EOF。
+    - YAML 段内的顶头 ``---`` 一律分节，缩进后的分隔线由 YAML 解析器
+      处理。普通文本不能仅因它是合法 YAML 字符串就被识别成配置。
+    - ``$script`` 由 Python tokenizer 识别字符串、括号和续行边界，完整
+      脚本经 AST 校验；本函数不执行脚本，不对脚本应用 Markdown 围栏规则。
+    - 匿名正文与普通具名块中的裸 ``$key:`` 不单独开块；分隔符后以 ``$``
+      开头却不是合法块头的行 → :class:`FormatError`。
     - 块体保留原文；``$script`` 单独进 :attr:`RawFya.script`。
 
     .. rubric:: 使用示例
@@ -438,25 +510,26 @@ def split_fya(text: str) -> RawFya:
         # raw.script == "pass"
 
     :param text: ``.fya`` 文件全文。
-    :return: :class:`RawFya` （YAML 段原文 / 匿名正文 / 具名块 / ``$script``）。
-    :raises flowing.errors.FormatError: 块路径重复或 ``$script`` 重复。
+    :return: :class:`RawFya` （YAML 文档流 / 匿名正文 / 具名块 / ``$script``）。
+    :raises flowing.errors.FormatError: 块头非法、块重复或 Python 脚本语法错误。
 
     .. seealso:: :func:`load_fya_yaml` —— 紧接着的 YAML 加载层。
     """
     lines = text.splitlines(keepends=True)
-    yaml_text = text
+    yaml_parts: list[str] = []
     blocks: dict[str, str] = {}
     body: str | None = None
     script: str | None = None
-    current_kind: str | None = None
     current_path: str | None = None
+    current_kind: str | None = None
     parts: list[str] = []
-    fence: tuple[str, int] | None = None
 
     def close_current():
-        nonlocal body, script
+        nonlocal body, script, current_kind, current_path, parts
         content = "".join(parts)
         if current_kind == "body":
+            if body is not None:
+                raise FormatError("the anonymous body block appears more than once")
             body = content
         elif current_path == "script":
             if script is not None:
@@ -466,57 +539,51 @@ def split_fya(text: str) -> RawFya:
             if current_path in blocks:
                 raise FormatError(f"duplicate block path: ${current_path}:")
             blocks[current_path] = content
+        current_kind = current_path = None
+        parts = []
 
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if current_kind is None:
-            if line.rstrip("\r\n") == "---":
-                prefix = "".join(lines[:index])
-                if _yaml_prefix_complete(prefix):
-                    header = _separated_header_at(lines, index + 1)
-                    yaml_text = prefix
-                    parts = []
-                    if header is None:
-                        current_kind = "body"
-                        current_path = None
-                        index += 1
-                    else:
-                        current_kind = "block"
-                        current_path = header
-                        index += 2
-                    continue
-            index += 1
-            continue
-
-        if fence is not None:
-            parts.append(line)
-            if _fence_end(line, fence):
-                fence = None
-            index += 1
-            continue
-
-        if line.rstrip("\r\n") == "---":
-            header = _block_header_at(lines, index + 1)
-            if header is not None:
+    start = 0
+    first = True
+    while start <= len(lines):
+        header = None if first else _separated_header_at(lines, start)
+        if header is not None:
+            close_current()
+            if header == "script" and script is not None:
+                raise FormatError("the $script block appears more than once")
+            if header in blocks:
+                raise FormatError(f"duplicate block path: ${header}:")
+            current_kind = "block"
+            current_path = header
+            start += 1
+            end = (_script_section_end(lines, start) if header == "script"
+                   else _text_section_end(lines, start))
+            parts = ["".join(lines[start:end])]
+        else:
+            end = _next_separator(lines, start)
+            content = "".join(lines[start:end])
+            if first or _is_yaml_mapping(content):
                 close_current()
-                current_kind = "block"
-                current_path = header
-                parts = []
-                index += 2
-                continue
-            if index + 1 < len(lines) and lines[index + 1].startswith("$"):
-                close_current()
-                _separated_header_at(lines, index + 1)
-
-        marker = _fence_start(line)
-        if marker is not None:
-            fence = marker
-        parts.append(line)
-        index += 1
+                if content:
+                    yaml_parts.append(content)
+            else:
+                end = _text_section_end(lines, start)
+                content = "".join(lines[start:end])
+                if current_kind is not None and current_path != "script":
+                    # 无块头且不是配置的后继段仍属当前文本；原分隔线是
+                    # 正文的一部分。独立匿名正文之间则须经过 YAML 段分隔。
+                    parts.extend((lines[start - 1], content))
+                else:
+                    close_current()
+                    current_kind = "body"
+                    parts = [content]
+        if end == len(lines):
+            break
+        start = end + 1
+        first = False
 
     close_current()
-    return RawFya(yaml_text=yaml_text, blocks=blocks, body=body, script=script)
+    return RawFya(yaml_text="\n---\n".join(yaml_parts),
+                  blocks=blocks, body=body, script=script)
 
 
 # ---------------------------------------------------------------------------
@@ -525,15 +592,17 @@ def split_fya(text: str) -> RawFya:
 
 
 def load_fya_yaml(text: str) -> dict[str, Any]:
-    """YAML 文本 → dict，标量 ``_`` 递归映射为 ``PENDING``。
+    """合并 YAML 文档流中的映射，标量 ``_`` 递归映射为 ``PENDING``。
 
     .. rubric:: 功能介绍
 
-    ``.fya`` 顶层段与 skill ``.md`` frontmatter 共用的 YAML 加载器——
+    ``.fya`` 配置段与 skill ``.md`` frontmatter 共用的 YAML 加载器——
     保证 ``_`` → ``PENDING`` 语义全框架只有这一处实现。
 
     .. rubric:: 行为要点
 
+    - 支持以 ``---`` 分隔的多个 YAML 文档；空文档跳过，各映射按顺序
+      合并。重复顶层字段 → :class:`FormatError`，不覆盖也不深度合并。
     - 映射规则：YAML 标量值恰为字符串 ``"_"`` →
       :data:`~flowing.parsable.PENDING`，递归作用于嵌套 dict/list
       （``args: {description: _}`` 内同样生效）；``$"_"`` 等其它字符串
@@ -557,32 +626,33 @@ def load_fya_yaml(text: str) -> dict[str, Any]:
 
         load_fya_yaml("a: _")["a"] is PENDING          # True
 
-    :param text: YAML 文本。
-    :return: 顶层映射 dict。
-    :raises flowing.errors.FormatError: 顶层不是映射，或 YAML 语法错误。
+    :param text: 单段 YAML 或多文档 YAML 文本。
+    :return: 合并后的顶层映射 dict。
+    :raises flowing.errors.FormatError: 顶层不是映射、顶层字段重复或 YAML 语法错误。
 
     .. seealso:: :data:`flowing.parsable.PENDING` —— 哨兵语义本体。
     """
-    # safe_load 语义经 ruamel YAML(typ="safe") 落实（全项目统一 ruamel）；
-    # 语法错误包装为 FormatError，ruamel 报文自带行号
-    if not text.strip():
-        return {}
+    data: dict[str, Any] = {}
     try:
-        data = YAML(typ="safe").load(text)
+        for index, document in enumerate(YAML(typ="safe").load_all(text), 1):
+            if document is None:
+                continue
+            if not isinstance(document, dict):
+                first = next(
+                    (i + 1 for i, line in enumerate(text.splitlines())
+                     if line.strip() and not line.lstrip().startswith("#")), 1)
+                raise FormatError(
+                    f".fya top level must be a mapping, got "
+                    f"{type(document).__name__} in document {index} "
+                    f"(stream starting at line {first})")
+            repeated = data.keys() & document.keys()
+            if repeated:
+                raise FormatError(
+                    f"duplicate top-level YAML field in document {index}: "
+                    f"{sorted(repeated, key=str)!r}")
+            data.update(document)
     except YAMLError as exc:
         raise FormatError(f".fya top-level YAML syntax error:\n{exc}") from exc
-    if data is None:
-        return {}
-    if not isinstance(data, dict):
-        # 行号取首个非注释非空行（safe_load 成功路径无异常 mark，就地扫描合成）
-        first = next(
-            (i + 1 for i, ln in enumerate(text.splitlines())
-             if ln.strip() and not ln.lstrip().startswith("#")),
-            1,
-        )
-        raise FormatError(
-            f".fya top level must be a mapping, got "
-            f"{type(data).__name__} (starting at line {first})")
     return _map_pending(data)
 
 

@@ -107,7 +107,7 @@ def test_real_yaml_flow_scalars_do_not_split(fixtures_dir):
 
 
 def test_column_zero_separator_in_quoted_scalar_remains_invalid_yaml():
-    with pytest.raises(FormatError, match="unexpected document separator"):
+    with pytest.raises(FormatError, match="YAML syntax error"):
         parse_fya('description: "first\n---\nsecond"')
 
 

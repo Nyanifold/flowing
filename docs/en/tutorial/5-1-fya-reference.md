@@ -43,8 +43,26 @@ in `_extra` (extensions read them via `__getattr__`).
 
 ### Anonymous body blocks, named blocks, and deep blocks
 
-- A `---` followed by ordinary text after the top-level YAML starts an
-  anonymous body block. Agent maps it to `system_prompt`, Skill maps it to
+- A column-zero line containing exactly `---` separates sections; the file
+  may start with `---`. A following section without a named-block header is
+  configuration if it parses completely as a **YAML mapping**. Multiple
+  configuration sections are combined in source order. Duplicate top-level
+  fields raise `FormatError`; values are not overwritten and nested mappings
+  are not merged across sections. An ordinary sentence that parses as a YAML
+  string is not configuration. For example, a Tool declaration:
+
+  ```yaml
+  ---
+  type: cli
+  ---
+  command: echo {{ text }}
+  args: {text: str}
+  ```
+
+- Column-zero `---` always divides YAML sections; separator lines inside
+  values must be indented. Text before the first separator is parsed as YAML.
+  Other text sections without configuration or a named-block header can form
+  an anonymous body. Agent maps it to `system_prompt`, Skill maps it to
   `content`, and Tool rejects it. Declaring a concrete value through the
   corresponding YAML field as well raises `FormatError`:
 
@@ -61,15 +79,23 @@ in `_extra` (extensions read them via `__getattr__`).
 - `$system_prompt:` / `$description:` / `$script:` are regular named blocks
   (multi-line raw content). A named block requires `---` immediately followed
   by its header; a bare `$script:` inside an anonymous body is ordinary content.
+  Explicitly named content remains raw text even when it resembles `key: value`.
+  Configuration sections may occur before or after text and scripts; at most
+  one anonymous body is allowed. Plain following text and its separator stay
+  in the current text block. Put mapping-shaped examples inside code fences
+  when they should remain text.
 - **Deep blocks are addressed by alias**: `$subagents.greet.args.style.description:`
   points at the empty slot of greet's override body — "list segments match by
   `EntryRef.alias`", and a miss raises `FormatError`;
 - Writing into an empty slot: `style: {}` (an explicit empty patch).
 - A `---` immediately followed by a valid header always starts a legacy named
   block. A following line that starts with `$` but is not a valid header is an
-  error. Inside Markdown code fences (``` or ~~~) within anonymous or named
-  bodies, `---` and `$key:` are ordinary content; an unclosed fence extends to
-  end of file.
+  error. Code fences (``` or ~~~) in anonymous or ordinary named bodies must
+  start at column zero with at least three marker characters. Their info
+  strings may contain symbols such as `c++` but no backticks. Closing fences
+  discard only trailing whitespace; they must start at column zero with the
+  same character and at least the opening length. Inside a fence, `---` and
+  `$key:` are ordinary content; an unclosed fence extends to end of file.
 
 ### glob expansion and `as`
 
@@ -83,7 +109,14 @@ through form filtering (miscellany such as `__pycache__` is skipped — writing
 
 `$script` is a Python module segment: `@on` hooks (declared on the class and
 registered during `__init__`), `setup()`, and instance methods are all
-allowed. `.fya` and a handwritten subclass are **compilation-equivalent**
+allowed. Python tokenization determines script boundaries: `---` inside
+strings, brackets, or continuations remains script content. The complete
+script is AST-validated; invalid syntax raises `FormatError` with the source
+file line number. Markdown fences do not affect scripts, so triple-quoted
+strings can contain fences and pseudo-headers. Parsing only checks syntax;
+the relevant resource-loading backend handles script execution.
+
+`.fya` and a handwritten subclass are **compilation-equivalent**
 (demo ① compares item by item: description / system_prompt template / args
 schema key set are all equal). The failure assertions are part of fail-fast:
 a mismatched `name` → `NameMismatchError`; an `@on` pointing at an

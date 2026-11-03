@@ -1,0 +1,7 @@
+---
+type: cli
+---
+description: Tool with multiple YAML sections
+command: echo {{ text }}
+---
+args: {text: str}

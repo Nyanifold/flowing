@@ -1,0 +1,20 @@
+---
+description: Agent with multiple YAML sections
+---
+tools: [builtin::pass]
+---
+# Instructions
+Follow the supplied instructions.
+```inline code```
+---
+$script:
+FENCE = """
+```python
+---
+$literal:
+"""
+
+def marker(self):
+    return FENCE
+---
+metadata: {mode: sections}
