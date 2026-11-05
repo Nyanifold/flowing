@@ -1,0 +1,84 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1520" height="728" viewBox="40 125 1520 728" role="img" aria-labelledby="title desc" xml:lang="en">
+  <title id="title">Flowing architecture and runtime mechanics</title>
+  <desc id="desc">Agent declarations compile into classes hosted by a Python application. The Runtime manages Agent instances and shared resources. Each Agent has its own message queue, work loop, history, state, and hooks; application policies attach through instance hooks.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#386471" />
+    </marker>
+  </defs>
+  <rect width="1520" height="728" fill="#fff" x="40" y="125" />
+  <g font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif" fill="#203e49">
+    <rect x="60" y="145" width="370" height="173" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="78" y="176" font-size="19" font-weight="650">① Definition / agent.fya</text>
+    <text x="78" y="205" font-size="16" fill="#56727d">Prompt · tool bindings · output contract</text>
+    <text x="78" y="232" font-size="16" fill="#56727d">$script / setup(self, ...)</text>
+    <text x="78" y="259" font-size="16" fill="#56727d">Reuse a parameterized Agent definition</text>
+    <rect x="520" y="145" width="500" height="173" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="538" y="176" font-size="19" font-weight="650">② Host Python application</text>
+    <text x="538" y="205" font-size="16" fill="#56727d">runtime = await launch(project)</text>
+    <text x="538" y="232" font-size="16" fill="#56727d">agent = await runtime.get_agent(id)</text>
+    <text x="538" y="259" font-size="16" fill="#56727d">Orchestration: sequence, branches, concurrency</text>
+    <rect x="1110" y="145" width="430" height="173" rx="6" fill="#f3f5fb" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="1128" y="176" font-size="19" font-weight="650">③ Application policies / Composables</text>
+    <text x="1128" y="205" font-size="16" fill="#56727d">use_retry · use_compact · use_validate_*</text>
+    <text x="1128" y="232" font-size="16" fill="#56727d">Approvals, rate limits, and application logic</text>
+    <text x="1128" y="259" font-size="16" fill="#56727d">Attach policies through instance hooks</text>
+    <path d="M430 226H520" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="435" y="194" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Compile to<tspan x="435" dy="17">Agent class</tspan>
+    </text>
+    <rect x="60" y="375" width="1480" height="458" rx="6" fill="#fbfdfd" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="78" y="406" font-size="19" font-weight="650">Runtime / instance management and resource assembly</text>
+    <rect x="85" y="430" width="300" height="114" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="103" y="461" font-size="19" font-weight="650">Runtime facilities</text>
+    <text x="103" y="490" font-size="16" fill="#56727d">Agent / Tool registries · lifecycle</text>
+    <text x="103" y="517" font-size="16" fill="#56727d">Accessible to Agents via Runtime</text>
+    <rect x="85" y="565" width="300" height="108" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="103" y="596" font-size="19" font-weight="650">Shared resources</text>
+    <text x="103" y="625" font-size="16" fill="#56727d">Database instances · environment</text>
+    <text x="103" y="652" font-size="16" fill="#56727d">Application services · connections</text>
+    <rect x="430" y="430" width="710" height="366" rx="6" fill="#eff8f8" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="448" y="461" font-size="19" font-weight="650">Agent A / own instance</text>
+    <rect x="455" y="488" width="180" height="87" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="473" y="519" font-size="18" font-weight="650">Message queue</text>
+    <text x="473" y="548" font-size="16" fill="#56727d">query / message</text>
+    <rect x="700" y="488" width="405" height="87" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="718" y="519" font-size="19" font-weight="650">Logical turn / work loop</text>
+    <text x="718" y="548" font-size="16" fill="#56727d">Context assembly → model → tools</text>
+    <path d="M635 531H700" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <rect x="455" y="628" width="285" height="83" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="473" y="659" font-size="19" font-weight="650">Message tree &amp; state</text>
+    <text x="473" y="688" font-size="15" fill="#56727d">History / context / registered state</text>
+    <rect x="805" y="628" width="300" height="83" rx="6" fill="#e3f2f2" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="823" y="659" font-size="19" font-weight="650">Instance hooks</text>
+    <text x="823" y="688" font-size="16" fill="#56727d">Observe · modify · intercept</text>
+    <path d="M540 575V628" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="464" y="603" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Message log</text>
+    <path d="M740 667H770V575" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="704" y="610" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Context read</text>
+    <path d="M955 628V575" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" stroke-dasharray="6 5" />
+    <text x="963" y="605" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Calls / turns</text>
+    <text x="455" y="743" font-size="15" fill="#56727d">Mechanics: message flow, error classification, and hook dispatch.<tspan x="455" dy="25">Applications compose policies.</tspan>
+    </text>
+    <rect x="1190" y="430" width="325" height="218" rx="6" fill="#eff8f8" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="1208" y="461" font-size="19" font-weight="650">Agent B / own instance</text>
+    <text x="1208" y="490" font-size="16" fill="#56727d">Own message queue and work loop</text>
+    <text x="1208" y="517" font-size="16" fill="#56727d">Own message history and state</text>
+    <text x="1208" y="544" font-size="16" fill="#56727d">Own hook registry</text>
+    <text x="1208" y="571" font-size="16" fill="#56727d">Multiple instances per definition</text>
+    <rect x="1190" y="694" width="325" height="102" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="1208" y="725" font-size="19" font-weight="650">Model and tool execution</text>
+    <text x="1208" y="754" font-size="16" fill="#56727d">Provider / Tool</text>
+    <text x="1208" y="781" font-size="16" fill="#56727d">Called by the Agent work loop</text>
+    <path d="M770 318V430" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="786" y="358" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">query() enqueue / await result</text>
+    <path d="M1325 318V347H1160V667H1156C1156 655 1140 655 1140 667H1105" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" stroke-dasharray="6 5" />
+    <text x="1174" y="366" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Register policy handlers</text>
+    <path d="M385 484H430" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="389" y="419" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Manage</text>
+    <path d="M1105 550H1130Q1148 550 1148 568V744H1190" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="1155" y="730" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Call</text>
+    <path d="M235 673V814H1352V796" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="788" y="809" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">Provide shared application resources</text>
+  </g>
+</svg>
