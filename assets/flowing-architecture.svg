@@ -1,0 +1,82 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1520" height="728" viewBox="40 125 1520 728" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">Flowing 系统架构与运行机制</title>
+  <desc id="desc">工程架构图，展示声明编译、宿主调用、Runtime、Agent 消息循环及通过钩子接入的策略。</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#386471" />
+    </marker>
+  </defs>
+  <rect width="1520" height="728" fill="#fff" x="40" y="125" />
+  <g font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif" fill="#203e49">
+    <rect x="60" y="145" width="370" height="173" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="78" y="176" font-size="19" font-weight="650">① 集中定义 / agent.fya</text>
+    <text x="78" y="205" font-size="16" fill="#56727d">提示词 · 工具绑定 · 输出契约</text>
+    <text x="78" y="232" font-size="16" fill="#56727d">$script / setup(self, ...)</text>
+    <text x="78" y="259" font-size="16" fill="#56727d">参数化复用同一份 Agent 定义</text>
+    <rect x="520" y="145" width="500" height="173" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="538" y="176" font-size="19" font-weight="650">② 宿主 Python 程序</text>
+    <text x="538" y="205" font-size="16" fill="#56727d">runtime = await launch(project)</text>
+    <text x="538" y="232" font-size="16" fill="#56727d">agent = await runtime.get_agent(id)</text>
+    <text x="538" y="259" font-size="16" fill="#56727d">外部编排：顺序、分支与并发控制</text>
+    <rect x="1110" y="145" width="430" height="173" rx="6" fill="#f3f5fb" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="1128" y="176" font-size="19" font-weight="650">③ 应用策略 / Composables</text>
+    <text x="1128" y="205" font-size="16" fill="#56727d">use_retry · use_compact · use_validate_*</text>
+    <text x="1128" y="232" font-size="16" fill="#56727d">审批、限流等应用自定义逻辑</text>
+    <text x="1128" y="259" font-size="16" fill="#56727d">通过实例钩子接入运行过程</text>
+    <path d="M430 226H520" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="435" y="211" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">编译为 Agent 类</text>
+    <rect x="60" y="375" width="1480" height="458" rx="6" fill="#fbfdfd" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="78" y="406" font-size="19" font-weight="650">Runtime / 实例管理与资源装配</text>
+    <rect x="85" y="430" width="300" height="114" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="103" y="461" font-size="19" font-weight="650">Runtime 管理设施</text>
+    <text x="103" y="490" font-size="16" fill="#56727d">Agent / Tool 注册表 · 生命周期</text>
+    <text x="103" y="517" font-size="16" fill="#56727d">Agent 可通过所属 Runtime 访问</text>
+    <rect x="85" y="565" width="300" height="108" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="103" y="596" font-size="19" font-weight="650">应用共享资源</text>
+    <text x="103" y="625" font-size="16" fill="#56727d">数据库实例 · 操作环境</text>
+    <text x="103" y="652" font-size="16" fill="#56727d">应用服务 · 外部连接</text>
+    <rect x="430" y="430" width="710" height="366" rx="6" fill="#eff8f8" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="448" y="461" font-size="19" font-weight="650">Agent A / 独立实例</text>
+    <rect x="455" y="488" width="180" height="87" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="473" y="519" font-size="19" font-weight="650">消息队列</text>
+    <text x="473" y="548" font-size="16" fill="#56727d">query / message</text>
+    <rect x="700" y="488" width="405" height="87" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="718" y="519" font-size="19" font-weight="650">逻辑 Turn / 工作循环</text>
+    <text x="718" y="548" font-size="16" fill="#56727d">组装上下文 → 调模型 → 执行工具</text>
+    <path d="M635 531H700" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <rect x="455" y="628" width="285" height="83" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="473" y="659" font-size="19" font-weight="650">消息树与持久状态</text>
+    <text x="473" y="688" font-size="16" fill="#56727d">历史 / 上下文 / 注册状态</text>
+    <rect x="805" y="628" width="300" height="83" rx="6" fill="#e3f2f2" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="823" y="659" font-size="19" font-weight="650">实例级钩子 hooks</text>
+    <text x="823" y="688" font-size="16" fill="#56727d">观察 · 改写 · 拦截</text>
+    <path d="M540 575V628" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="464" y="603" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">消息记录</text>
+    <path d="M740 667H770V575" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="704" y="610" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">上下文读取</text>
+    <path d="M955 628V575" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" stroke-dasharray="6 5" />
+    <text x="963" y="605" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">介入调用与回合</text>
+    <text x="455" y="768" font-size="15" fill="#56727d">机制：消息流转、错误分类与钩子分发；策略由应用组合。</text>
+    <rect x="1190" y="430" width="325" height="218" rx="6" fill="#eff8f8" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="1208" y="461" font-size="19" font-weight="650">Agent B / 独立实例</text>
+    <text x="1208" y="490" font-size="16" fill="#56727d">独立消息队列与工作循环</text>
+    <text x="1208" y="517" font-size="16" fill="#56727d">独立消息历史与状态</text>
+    <text x="1208" y="544" font-size="16" fill="#56727d">独立钩子注册表</text>
+    <text x="1208" y="571" font-size="16" fill="#56727d">同一声明可挂载多个实例</text>
+    <rect x="1190" y="694" width="325" height="102" rx="6" fill="#f4f9fa" stroke="#91b3bd" stroke-width="1.5" />
+    <text x="1208" y="725" font-size="19" font-weight="650">模型与工具执行</text>
+    <text x="1208" y="754" font-size="16" fill="#56727d">Provider / Tool</text>
+    <text x="1208" y="781" font-size="16" fill="#56727d">由 Agent 运行过程调用</text>
+    <path d="M770 318V430" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="786" y="358" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">query() 投递消息 / 等待结果</text>
+    <path d="M1325 318V347H1160V667H1156C1156 655 1140 655 1140 667H1105" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" stroke-dasharray="6 5" />
+    <text x="1174" y="366" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">注册策略 handler</text>
+    <path d="M385 484H430" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="389" y="419" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">管理</text>
+    <path d="M1105 550H1130Q1148 550 1148 568V744H1190" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="1155" y="730" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">调用</text>
+    <path d="M235 673V814H1352V796" fill="none" stroke="#386471" stroke-width="1.8" marker-end="url(#a)" />
+    <text x="788" y="809" font-size="14" fill="#386471" paint-order="stroke" stroke="white" stroke-width="5" stroke-linejoin="round">提供应用共享资源</text>
+  </g>
+</svg>

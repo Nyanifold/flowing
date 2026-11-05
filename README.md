@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://flowing-agent.readthedocs.io/en/index.html"><img src="https://readthedocs.org/projects/flowing-agent/badge/?version=latest" alt="Documentation"></a>
+  <a href="https://flowing-agent.readthedocs.io/en/index.html"><img src="https://img.shields.io/readthedocs/flowing-agent/latest" alt="Documentation"></a>
   <a href="https://pypi.org/project/flowing-agent/"><img src="https://img.shields.io/pypi/v/flowing-agent?cacheSeconds=300" alt="PyPI version"></a>
   <img src="https://img.shields.io/badge/python-%E2%89%A53.13-blue" alt="Python ≥ 3.13">
 </p>
@@ -13,6 +13,8 @@
 </p>
 
 **Flowing** is a lightweight, extensible agent runtime framework for complex interactions (Python ≥ 3.13). It consolidates the entire definition of a single agent into one declarative `.fya` file, leaves the hosting and organization of multiple agents to an embeddable runtime, and opens behavior up to extension through plugins, composables, and hooks. Messages and state are persisted automatically, and history is organized as a message tree that can be edited at fine granularity. Adoption unfolds on demand: start with a single `.fya` file and the REPL, then gradually introduce tools, subagents, plugins, composables, and persistent state, up to embedding the runtime into a host application. The framework core handles only message flow, error classification, and hook dispatch; policies such as retries, compaction, and approvals are mounted on demand as composables or plugins.
+
+![Flowing architecture and runtime mechanics](assets/flowing-architecture.en.svg)
 
 ## Who it's for
 
