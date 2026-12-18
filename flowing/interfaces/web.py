@@ -63,6 +63,7 @@ from aiohttp import web
 from flowing.runtime import launch
 
 from flowing.interfaces import EXIT_OK, EXIT_RUNTIME_ERROR
+from flowing.interfaces._http_security import is_wildcard_host, resolve_auth_token
 from flowing.interfaces.serve import _build_app, _serve_runtime
 
 
@@ -301,7 +302,21 @@ async def cmd_web(
     assets = get_frontend_assets()
 
     async def _index(request: web.Request) -> web.Response:
-        return web.Response(text=assets.index_html, content_type="text/html")
+        return web.Response(
+            text=assets.index_html,
+            content_type="text/html",
+            headers={
+                "Cache-Control": "no-cache",
+                "Content-Security-Policy": (
+                    "default-src 'self'; "
+                    "script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data: blob:; "
+                    "connect-src 'self'; "
+                    "frame-ancestors 'none'"
+                ),
+            },
+        )
 
     async def _asset(request: web.Request) -> web.Response:
         name = request.match_info["name"]
@@ -316,4 +331,14 @@ async def cmd_web(
     )
     # 增量注册表与 WEB_EXTRA_ENDPOINTS 一一对应（封闭集断言）
     assert tuple(f"{m} {p.replace('/{name}', '/*')}" for m, p, _ in extra_routes) == WEB_EXTRA_ENDPOINTS
-    return await _serve_runtime(runtime, _build_app(runtime, extra_routes), host, port)
+    if is_wildcard_host(host) and not resolve_auth_token():
+        print(
+            f"warning: binding to {host} without FLOWING_SERVE_TOKEN exposes the Web UI without auth",
+            file=sys.stderr,
+        )
+    return await _serve_runtime(
+        runtime,
+        _build_app(runtime, extra_routes, bind_host=host),
+        host,
+        port,
+    )

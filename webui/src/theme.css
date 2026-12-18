@@ -1,74 +1,238 @@
 @import "tailwindcss";
 
-/* 语义 token 直接借用 kimi web 的亮色主题（~/agents/kimi-cli/web/src/index.css
-   的 :root oklch 变量组，kimi-code 系 @ 2026-09；组件组织方式对齐其
-   components/ai-elements 与 features/chat/components）。 */
-:root {
+/* 语义设计 Token（兼容亮色 / 暗色 / 跟随系统；借鉴 pi/p2 极简平面层次与
+   deepseek-harness/kimi 语义变量组织）。首帧前由 index.html 内联脚本同步写入
+   data-theme，避免暗色闪烁。 */
+:root,
+:root[data-theme="light"] {
   --radius: 0.5rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.141 0.005 285.823);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.141 0.005 285.823);
-  --muted: oklch(0.967 0.001 286.375);
-  --muted-foreground: oklch(0.552 0.016 285.938);
-  --accent: oklch(0.967 0.001 286.375);
-  --accent-foreground: oklch(0.21 0.006 285.885);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.92 0.004 286.32);
-  --input: oklch(0.92 0.004 286.32);
-  --ring: oklch(0.7 0.15 230);
-  --primary: oklch(0.55 0.18 255);
-  --primary-foreground: oklch(0.985 0 0);
-  --success: oklch(0.6 0.2 145);
-  --warning: oklch(0.7 0.15 75);
+  --background: oklch(0.996 0.002 90);
+  --surface: oklch(1 0 0);
+  --surface-raised: oklch(0.985 0.002 286);
+  --foreground: oklch(0.16 0.006 285);
+  --muted: oklch(0.96 0.003 286);
+  --muted-foreground: oklch(0.49 0.014 285);
+  --faint: oklch(0.62 0.012 285);
+  --accent: oklch(0.945 0.005 280);
+  --accent-foreground: oklch(0.18 0.006 285);
+  --sidebar-bg: oklch(0.972 0.002 286);
+  --user-bubble: oklch(0.95 0.025 250);
+  --user-bubble-fg: oklch(0.24 0.05 255);
+  --destructive: oklch(0.56 0.22 25);
+  --destructive-soft: oklch(0.96 0.03 25);
+  --border: oklch(0.905 0.004 286);
+  --input: oklch(0.88 0.005 286);
+  --ring: oklch(0.62 0.16 250);
+  --primary: oklch(0.53 0.175 255);
+  --primary-foreground: oklch(0.99 0 0);
+  --success: oklch(0.58 0.17 148);
+  --warning: oklch(0.66 0.16 72);
+  --warning-soft: oklch(0.965 0.03 80);
+
+  --tok-key: #0550ae;
+  --tok-str: #0e7a38;
+  --tok-num: #7c3aed;
+  --tok-kw: #b45309;
+  --tok-com: #6e7781;
   color-scheme: light;
 }
 
-body {
+:root[data-theme="dark"] {
+  --background: oklch(0.155 0.004 285);
+  --surface: oklch(0.19 0.005 285);
+  --surface-raised: oklch(0.225 0.006 285);
+  --foreground: oklch(0.935 0.003 90);
+  --muted: oklch(0.235 0.005 285);
+  --muted-foreground: oklch(0.71 0.01 285);
+  --faint: oklch(0.56 0.01 285);
+  --accent: oklch(0.26 0.008 285);
+  --accent-foreground: oklch(0.96 0.002 90);
+  --sidebar-bg: oklch(0.135 0.004 285);
+  --user-bubble: oklch(0.26 0.045 255);
+  --user-bubble-fg: oklch(0.92 0.02 245);
+  --destructive: oklch(0.67 0.2 25);
+  --destructive-soft: oklch(0.26 0.06 25);
+  --border: oklch(0.275 0.006 285);
+  --input: oklch(0.31 0.008 285);
+  --ring: oklch(0.66 0.16 250);
+  --primary: oklch(0.68 0.155 252);
+  --primary-foreground: oklch(0.13 0.01 255);
+  --success: oklch(0.68 0.16 148);
+  --warning: oklch(0.76 0.14 75);
+  --warning-soft: oklch(0.28 0.045 75);
+
+  --tok-key: #79c0ff;
+  --tok-str: #7ee787;
+  --tok-num: #d2a8ff;
+  --tok-kw: #ffa657;
+  --tok-com: #8b949e;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
   margin: 0;
+}
+
+body {
   background: var(--background);
   color: var(--foreground);
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Noto Sans SC", Roboto, sans-serif;
   font-size: 13px;
+  -webkit-font-smoothing: antialiased;
 }
 
+/* 不在尾部裸写 monospace，避免 Windows 中文环境回退到宋体（参考 dsh base.css） */
 .mono {
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "PingFang SC", sans-serif;
 }
 
-/* markdown 正文（react-markdown 容器；对应 kimi 的 MessageResponse 呈现面） */
-.md { line-height: 1.65; font-size: 13.5px; word-break: break-word; }
-.md p { margin: .3rem 0; }
-.md pre {
-  background: var(--muted); border: 1px solid var(--border); border-radius: 8px;
-  padding: .55rem .75rem; overflow-x: auto;
+/* 细滚动条 */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in oklch, var(--muted-foreground) 26%, transparent);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklch, var(--muted-foreground) 45%, transparent);
+}
+
+/* Markdown 正文 */
+.md {
+  line-height: 1.65;
+  font-size: 13.5px;
+  word-break: break-word;
+}
+.md > :first-child {
+  margin-top: 0;
+}
+.md > :last-child {
+  margin-bottom: 0;
+}
+.md p {
+  margin: 0.35rem 0;
 }
 .md code {
-  font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; font-size: 12px;
-  background: var(--muted); border-radius: 4px; padding: 0 .3em;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, sans-serif;
+  font-size: 12px;
+  background: var(--muted);
+  border-radius: 4px;
+  padding: 0.08em 0.32em;
 }
-.md pre code { background: none; padding: 0; }
-.md a { color: var(--primary); }
-.md h1, .md h2, .md h3, .md h4 { margin: .5rem 0 .2rem; font-size: 14.5px; }
-.md ul, .md ol { margin: .2rem 0; padding-left: 1.4em; }
+.md pre code {
+  background: none;
+  padding: 0;
+  border-radius: 0;
+}
+.md a {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  margin: 0.75rem 0 0.3rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.md h1 { font-size: 16px; }
+.md h2 { font-size: 15px; }
+.md h3 { font-size: 14px; }
+.md h4 { font-size: 13.5px; }
+.md ul,
+.md ol {
+  margin: 0.3rem 0;
+  padding-left: 1.45em;
+}
+.md ul { list-style-type: disc; }
+.md ol { list-style-type: decimal; }
+.md li { margin: 0.12rem 0; }
 .md blockquote {
-  margin: .3rem 0; padding-left: .7em; border-left: 3px solid var(--border);
+  margin: 0.4rem 0;
+  padding: 0.1rem 0 0.1rem 0.75rem;
+  border-left: 2px solid var(--border);
   color: var(--muted-foreground);
 }
+.md table {
+  border-collapse: collapse;
+  margin: 0.45rem 0;
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+  font-size: 12.5px;
+}
+.md th,
+.md td {
+  border: 1px solid var(--border);
+  padding: 0.3rem 0.55rem;
+  text-align: left;
+}
+.md th {
+  background: var(--muted);
+  font-weight: 600;
+}
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 0.7rem 0;
+}
 
-/* JSON 高亮 */
-.j-key { color: #0550ae; }
-.j-str { color: #0e7a38; }
-.j-num { color: #8250df; }
-.j-kw  { color: #a9610a; }
+/* 语法着色 Token（纯 React 节点渲染，无 dangerouslySetInnerHTML） */
+.tok-key { color: var(--tok-key); }
+.tok-str { color: var(--tok-str); }
+.tok-num { color: var(--tok-num); }
+.tok-kw  { color: var(--tok-kw); }
+.tok-com { color: var(--tok-com); font-style: italic; }
 
-/* 流式中的呼吸点（对应 kimi assistant 消息的 glow-pulse） */
+/* 流式呼吸点 */
 @keyframes glow-pulse {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.4; }
+  50% { opacity: 0.38; }
 }
 .streaming-dot {
   background: var(--success);
-  box-shadow: 0 0 6px rgba(34, 197, 94, 0.4);
+  box-shadow: 0 0 6px color-mix(in oklch, var(--success) 55%, transparent);
   animation: glow-pulse 1.5s ease-in-out infinite;
+}
+
+/* 仅在支持 hover 的设备上启用悬浮操作显隐，避免移动端点击粘滞 */
+.hover-reveal {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.group:hover .hover-reveal,
+.group:focus-within .hover-reveal,
+.hover-reveal:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .hover-reveal {
+    opacity: 0.85;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streaming-dot {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

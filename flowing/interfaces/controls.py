@@ -102,24 +102,35 @@ def available_model_tags(agent: Agent) -> list[str]:
     return list(tags) if isinstance(tags, dict) else []
 
 
-HELP_LINES: tuple[str, ...] = (
-    "/help                list all commands (this help)",
-    "/exit  /quit         exit repl (graceful shutdown, then exit with code 0)",
-    "/agent <agent_id>    switch the foreground binding (dormant ids are restored)",
-    "/agents              list recorded Agents (including dormant records)",
-    "/new [agent_type]    create a new root Agent and bind it",
-    "/snapshot            print a read-only snapshot of the current Runtime",
-    "/messages [v]       print the message chain (v = full content)",
-    "/model [tag]         show current & available tags / switch model_tag",
-    "/context [v]         show context window usage estimate (v = per-part breakdown)",
-    "/status              print a status rollup of the bound Agent",
-    "/tasks [cancel <id>] list background tasks / cancel one",
-    "/export [format]     export the bound Agent's message chain (md default)",
-    "/rewind <msg_id>     move the current head to a historical message (fork)",
-    "/cancel              cooperatively stop the bound Agent",
-    "/pause  /resume      pause / resume the bound Agent",
+COMMAND_SPECS: tuple[dict[str, object], ...] = (
+    {"name": "help", "usage": "/help", "scope": "runtime", "summary": "list all commands (this help)"},
+    {"name": "exit", "aliases": ["quit"], "usage": "/exit  /quit", "scope": "shell", "summary": "exit repl (graceful shutdown, then exit with code 0)"},
+    {"name": "agent", "usage": "/agent <agent_id>", "scope": "shell", "summary": "switch the foreground binding (dormant ids are restored)"},
+    {"name": "agents", "usage": "/agents", "scope": "runtime", "summary": "list recorded Agents (including dormant records)"},
+    {"name": "new", "usage": "/new [agent_type]", "scope": "shell", "summary": "create a new root Agent and bind it"},
+    {"name": "snapshot", "usage": "/snapshot", "scope": "runtime", "summary": "print a read-only snapshot of the current Runtime"},
+    {"name": "messages", "usage": "/messages [v]", "scope": "agent", "summary": "print the message chain (v = full content)"},
+    {"name": "model", "usage": "/model [tag]", "scope": "agent", "summary": "show current & available tags / switch model_tag"},
+    {"name": "context", "usage": "/context [v]", "scope": "agent", "summary": "show context window usage estimate (v = per-part breakdown)"},
+    {"name": "status", "usage": "/status", "scope": "agent", "summary": "print a status rollup of the bound Agent"},
+    {"name": "tasks", "usage": "/tasks [cancel <id>]", "scope": "agent", "summary": "list background tasks / cancel one"},
+    {"name": "export", "usage": "/export [format]", "scope": "agent", "summary": "export the bound Agent's message chain (md default)"},
+    {"name": "rewind", "usage": "/rewind <msg_id>", "scope": "agent", "summary": "move the current head to a historical message (fork)"},
+    {"name": "cancel", "usage": "/cancel", "scope": "agent", "summary": "cooperatively stop the bound Agent"},
+    {"name": "pause", "usage": "/pause  /resume", "aliases": ["resume"], "scope": "agent", "summary": "pause / resume the bound Agent"},
 )
-"""命令的一句话说明（/help 用；与 repl ``SLASH_COMMANDS`` 一一对应）。"""
+"""共享 slash 命令结构化目录（单一真源：REPL / ``GET /commands`` / Web ``/`` 补全共用）。"""
+
+
+def command_specs() -> list[dict[str, object]]:
+    """返回可直接 JSON 序列化的 slash 命令元数据副本。"""
+    return [dict(spec) for spec in COMMAND_SPECS]
+
+
+HELP_LINES: tuple[str, ...] = tuple(
+    f"{spec['usage']:<20} {spec['summary']}" for spec in COMMAND_SPECS
+)
+"""命令的一句话说明（/help 用；由 :data:`COMMAND_SPECS` 派生）。"""
 
 
 def _fold(text: str, limit: int = 80) -> str:

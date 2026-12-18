@@ -6,7 +6,9 @@
 import asyncio
 import dataclasses
 import json
+import logging
 import sys
+from collections import OrderedDict
 from datetime import datetime
 from uuid import uuid4
 
@@ -14,7 +16,13 @@ from aiohttp import web
 
 from flowing.agent import Agent, TurnContext, TurnResult, build_turn_result
 from flowing.errors import AgentTypeNotFoundError
-from flowing.interfaces.controls import available_model_tags, slash_lines
+from flowing.interfaces._http_security import (
+    build_security_middlewares,
+    is_wildcard_host,
+    resolve_auth_token,
+)
+from flowing.interfaces.controls import available_model_tags, command_specs, slash_lines
+from flowing.interfaces.repl_debug import _eval_agent, _eval_runtime
 from flowing.message import Message, TextBlock, to_record
 from flowing.providers import ProviderDelta
 from flowing.runtime import Runtime, launch
@@ -68,7 +76,11 @@ SERVE_ENDPOINTS: tuple[str, ...] = (
     "GET /agents/<agent-id>/export",
     "GET /agents/<agent-id>/tree",
     "POST /agents/<agent-id>/command",
+    "GET /agents/<agent-id>/debug",
+    "PATCH /agents/<agent-id>/debug",
+    "POST /agents/<agent-id>/debug/eval",
     "PATCH /agents/<agent-id>",
+    "GET /commands",
     "GET /help",
     "GET /snapshot",
     "GET /healthz",
@@ -119,17 +131,277 @@ _SSE_HEARTBEAT_INTERVAL = 1.0
 """SSE 心跳间隔（秒）：无事件时写注释行保活并检测客户端断线。"""
 
 
-def _json(data: object, status: int = 200) -> web.Response:
+_IDEMPOTENCY_MAX_PER_AGENT = 256
+_DEBUG_REPR_LIMIT = 400
+_DEBUG_PROTECTED_ATTRS = frozenset({
+    "node_id", "runtime", "hooks",
+    "_messages", "_state_bag", "_state_bags", "_core_state", "_tree_store",
+    "_parent_id", "_tool_entries", "_subagent_entries",
+})
+_logger = logging.getLogger("flowing.serve")
+
+
+def _debug_serialize(value: object, *, _depth: int = 0) -> tuple[object, bool, str, str]:
+    """将任意 Python 对象安全投影为调试面板可展示的 ``(value, json_editable, raw_type, repr)``。"""
+    raw_type = type(value).__name__
+    if value is None or isinstance(value, (bool, int, float, str)):
+        r = repr(value)
+        if len(r) > _DEBUG_REPR_LIMIT:
+            r = r[:_DEBUG_REPR_LIMIT] + "…"
+        return value, True, raw_type, r
+    if _depth < 3 and isinstance(value, list) and len(value) <= 200:
+        items = []
+        all_ok = True
+        for item in value:
+            sv, ok, _, _ = _debug_serialize(item, _depth=_depth + 1)
+            items.append(sv)
+            if not ok:
+                all_ok = False
+        r = repr(value)
+        if len(r) > _DEBUG_REPR_LIMIT:
+            r = r[:_DEBUG_REPR_LIMIT] + "…"
+        return items, all_ok, raw_type, r
+    if _depth < 3 and isinstance(value, dict) and len(value) <= 200:
+        out: dict[str, object] = {}
+        all_ok = True
+        for k, v in value.items():
+            if not isinstance(k, (str, int, float, bool)) and k is not None:
+                all_ok = False
+                ks = str(k)
+            else:
+                ks = str(k)
+                if not isinstance(k, str):
+                    all_ok = False
+            sv, ok, _, _ = _debug_serialize(v, _depth=_depth + 1)
+            out[ks] = sv
+            if not ok:
+                all_ok = False
+        r = repr(value)
+        if len(r) > _DEBUG_REPR_LIMIT:
+            r = r[:_DEBUG_REPR_LIMIT] + "…"
+        return out, all_ok, raw_type, r
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        try:
+            d = dataclasses.asdict(value)
+            r = repr(value)
+            if len(r) > _DEBUG_REPR_LIMIT:
+                r = r[:_DEBUG_REPR_LIMIT] + "…"
+            return json.loads(json.dumps(d, ensure_ascii=False, default=str)), False, raw_type, r
+        except Exception:
+            pass
+    try:
+        r = repr(value)
+    except Exception as exc:
+        r = f"<repr failed: {exc}>"
+    if len(r) > _DEBUG_REPR_LIMIT:
+        r = r[:_DEBUG_REPR_LIMIT] + "…"
+    return r, False, raw_type, r
+
+
+def _inspect_agent_debug(
+    agent: Agent,
+    *,
+    include_private: bool = False,
+    watch_exprs: list[str] | None = None,
+) -> dict:
+    """采集 Agent 的 state / state_bags / attributes / properties / watches 调试视图。"""
+    state_bag = agent.__dict__.get("_state_bag")
+    default_state: dict[str, object] = {}
+    if state_bag is not None:
+        persisted = object.__getattribute__(state_bag, "_persisted") if hasattr(state_bag, "_persisted") else {}
+        for k, v in dict(persisted).items():
+            default_state[str(k)] = v
+
+    named_bags: dict[str, dict[str, object]] = {}
+    raw_bags = agent.__dict__.get("_state_bags")
+    if isinstance(raw_bags, dict):
+        for bag_name, bag_view in raw_bags.items():
+            if bag_view is state_bag:
+                continue
+            try:
+                b_persisted = object.__getattribute__(bag_view, "_persisted")
+                named_bags[str(bag_name)] = dict(b_persisted)
+            except Exception:
+                named_bags[str(bag_name)] = {}
+
+    attributes: list[dict[str, object]] = []
+    seen: set[str] = set()
+
+    # 1. @property 描述符（含只读属性与可写属性）
+    for cls in type(agent).__mro__:
+        if cls is object:
+            break
+        for name, descriptor in cls.__dict__.items():
+            if name in seen or not isinstance(descriptor, property):
+                continue
+            is_priv = name.startswith("_")
+            if is_priv and not include_private:
+                continue
+            seen.add(name)
+            try:
+                val = getattr(agent, name)
+            except Exception as exc:
+                attributes.append({
+                    "name": name,
+                    "origin": "property",
+                    "value": f"<error: {exc}>",
+                    "raw_type": "error",
+                    "repr": f"<error: {exc}>",
+                    "editable": False,
+                    "json_editable": False,
+                    "is_private": is_priv,
+                    "deletable": False,
+                })
+                continue
+            sv, json_ok, raw_type, r = _debug_serialize(val)
+            editable = (descriptor.fset is not None and name not in _DEBUG_PROTECTED_ATTRS) or name == "paused"
+            if name == "paused":
+                json_ok = True
+            attributes.append({
+                "name": name,
+                "origin": "property",
+                "value": sv,
+                "raw_type": raw_type,
+                "repr": r,
+                "editable": editable and json_ok,
+                "json_editable": json_ok,
+                "is_private": is_priv,
+                "deletable": False,
+            })
+
+    # 2. 实例 __dict__ 属性
+    for name, val in sorted(agent.__dict__.items()):
+        if name in seen:
+            continue
+        is_priv = name.startswith("_")
+        if is_priv and not include_private:
+            continue
+        seen.add(name)
+        if name in ("_messages", "_state_bag", "_state_bags", "_core_state"):
+            summary = (
+                f"<{type(val).__name__} len={len(val)}>"
+                if hasattr(val, "__len__")
+                else f"<{type(val).__name__}>"
+            )
+            attributes.append({
+                "name": name,
+                "origin": "instance",
+                "value": summary,
+                "raw_type": type(val).__name__,
+                "repr": summary,
+                "editable": False,
+                "json_editable": False,
+                "is_private": is_priv,
+                "deletable": False,
+            })
+            continue
+        sv, json_ok, raw_type, r = _debug_serialize(val)
+        protected = name in _DEBUG_PROTECTED_ATTRS or (name.startswith("__") and name.endswith("__"))
+        attributes.append({
+            "name": name,
+            "origin": "instance",
+            "value": sv,
+            "raw_type": raw_type,
+            "repr": r,
+            "editable": (not protected) and json_ok,
+            "json_editable": json_ok,
+            "is_private": is_priv,
+            "deletable": (not protected) and (not is_priv),
+        })
+
+    # 3. _extra 扩展域
+    extra = agent.__dict__.get("_extra")
+    if isinstance(extra, dict):
+        for name, val in sorted(extra.items()):
+            if name in seen:
+                continue
+            sv, json_ok, raw_type, r = _debug_serialize(val)
+            attributes.append({
+                "name": str(name),
+                "origin": "extra",
+                "value": sv,
+                "raw_type": raw_type,
+                "repr": r,
+                "editable": json_ok,
+                "json_editable": json_ok,
+                "is_private": False,
+                "deletable": True,
+            })
+
+    # 4. 可选 watch 表达式实时求值
+    watches: list[dict[str, object]] = []
+    for expr in watch_exprs or []:
+        e = expr.strip()
+        if not e:
+            continue
+        ok, res = _eval_agent(agent, e)
+        if ok:
+            sv, _, raw_type, r = _debug_serialize(res)
+            watches.append({"expr": e, "ok": True, "value": sv, "raw_type": raw_type, "repr": r})
+        else:
+            watches.append({"expr": e, "ok": False, "error": str(res)})
+
+    return {
+        "meta": {
+            "agent_id": agent.node_id,
+            "agent_type": agent.runtime._agent_pool.get(agent.node_id, {}).get("agent_type"),
+            "head": agent.current_head_id,
+            "busy": agent.current_turn is not None,
+            "paused": bool(agent.paused),
+            "message_count": len(agent._messages),
+            "task_count": len(agent.get_background_tasks()),
+            "model_tag": getattr(agent, "model_tag", None),
+            "state_bag_names": list(named_bags.keys()),
+        },
+        "state": default_state,
+        "state_bags": named_bags,
+        "attributes": attributes,
+        "watches": watches,
+    }
+
+
+def _context_usage_dict(agent: Agent) -> dict | None:
+    """安全读取 Agent 上下文占用估计（含 ``usage_ratio``）。"""
+    try:
+        est = agent.estimate_context_tokens()
+        d = dataclasses.asdict(est)
+        d["usage_ratio"] = (
+            d["tokens"] / d["context_window"]
+            if d.get("context_window") else None
+        )
+        return d
+    except Exception:
+        return None
+
+
+def _message_chain(agent: Agent, *, head_id: str | None = None) -> list[Message]:
+    """按时间正序（根 → head）返回指定 head 的消息祖先链。"""
+    chain: list[Message] = []
+    mid = agent.current_head_id if head_id is None else head_id
+    while mid is not None:
+        msg = agent._messages.get(mid)
+        if msg is None:
+            break   # 孤儿链断点：到断点即终止（与 _assemble_context 同口径）
+        chain.append(msg)
+        mid = msg.parent_id
+    chain.reverse()
+    return chain
+
+
+def _json(data: object, status: int = 200, *, headers: dict[str, str] | None = None) -> web.Response:
     """JSON 响应的统一出口（中文不转义；datetime 等非原生类型经 str 兜底）。"""
     return web.Response(
         text=json.dumps(data, ensure_ascii=False, default=str),
-        status=status, content_type="application/json",
+        status=status,
+        content_type="application/json",
+        headers=headers,
     )
 
 
-def _error(status: int, message: str) -> web.Response:
-    """错误响应的统一出口（body 一律 ``{"error": ...}``）。"""
-    return _json({"error": message}, status=status)
+def _error(status: int, message: str, *, code: str | None = None) -> web.Response:
+    """错误响应的统一出口（body 一律 ``{"error": ...}``，机器可读码走 ``X-Error-Code``）。"""
+    headers = {"X-Error-Code": code} if code else None
+    return _json({"error": message}, status=status, headers=headers)
 
 
 @web.middleware
@@ -142,7 +414,7 @@ async def _error_middleware(request: web.Request, handler) -> web.Response:
     except web.HTTPException:
         raise
     except Exception as exc:
-        return _error(500, f"{type(exc).__name__}: {exc}")
+        return _error(500, f"{type(exc).__name__}: {exc}", code="internal_error")
 
 
 async def _resolve_agent(runtime: Runtime, agent_id: str) -> Agent | web.Response:
@@ -156,18 +428,24 @@ async def _resolve_agent(runtime: Runtime, agent_id: str) -> Agent | web.Respons
     :class:`web.Response` （调用方 ``isinstance`` 判别后直接返回）。
     """
     if agent_id not in runtime._nodes and agent_id not in runtime._agent_pool:
-        return _error(404, "unknown agent")   # 纯 ghost（对 message/messages/cancel/stream 同律）
+        return _error(404, "unknown agent", code="unknown_agent")
     try:
         node = await runtime.get_agent(agent_id)   # 休眠记录现场恢复
     except Exception as exc:
         # 有记录但 recover 抛异常（session 目录损坏等）：500 + 错误摘要
-        return _error(500, f"recover failed: {exc}")
+        return _error(500, f"recover failed: {exc}", code="recover_failed")
     if not isinstance(node, Agent):
-        return _error(404, "unknown agent")   # Workflow 根等：不是可投递目标
+        return _error(404, "unknown agent", code="unknown_agent")
     return node
 
 
-def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ...] = ()) -> web.Application:
+def _build_app(
+    runtime: Runtime,
+    extra_routes: tuple[tuple[str, str, object], ...] = (),
+    *,
+    bind_host: str | None = "127.0.0.1",
+    auth_token: str | None = None,
+) -> web.Application:
     """serve / web 共享的 HTTP 骨架（内部 API，不属稳定契约）。
 
     端点注册表 ``routes`` 的键与 :data:`SERVE_ENDPOINTS` 一一对应
@@ -175,27 +453,95 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
     增量端点（``GET /`` / ``GET /assets/{name}``），serve 侧恒为空。
     ``(method, aiohttp 路径模板, handler)`` 三元组逐条注册。
     """
+    # 每 Agent 幂等表：request_id → (text, response_payload, status_code)
+    idempotency: dict[str, OrderedDict[str, tuple[str, dict, int]]] = {}
+    background_tasks: set[asyncio.Task] = set()
+
+    def _remember_request(agent_id: str, req_id: str, text: str, payload: dict, status: int) -> None:
+        cache = idempotency.setdefault(agent_id, OrderedDict())
+        cache[req_id] = (text, payload, status)
+        cache.move_to_end(req_id)
+        while len(cache) > _IDEMPOTENCY_MAX_PER_AGENT:
+            cache.popitem(last=False)
 
     async def _post_message(request: web.Request) -> web.Response:
         try:
             body = await request.json()
         except json.JSONDecodeError:
-            return _error(400, "request body must be a JSON object")
+            return _error(400, "request body must be a JSON object", code="invalid_json")
         if not isinstance(body, dict) or not isinstance(body.get("text"), str):
-            return _error(400, "request body is missing a text field or text is not a string")
-        agent = await _resolve_agent(runtime, request.match_info["agent_id"])
+            return _error(
+                400,
+                "request body is missing a text field or text is not a string",
+                code="invalid_text",
+            )
+        text: str = body["text"]
+        req_id = body.get("request_id")
+        if req_id is not None and (not isinstance(req_id, str) or not req_id.strip()):
+            return _error(400, "request_id must be a non-empty string", code="invalid_request_id")
+        agent_id = request.match_info["agent_id"]
+        agent = await _resolve_agent(runtime, agent_id)
         if isinstance(agent, web.Response):
             return agent
-        result: TurnResult = await agent.query(body["text"])   # 等待回合结果
+
+        if req_id:
+            cached = idempotency.get(agent_id, {}).get(req_id)
+            if cached is not None:
+                prev_text, prev_payload, prev_status = cached
+                if prev_text != text:
+                    return _error(
+                        409,
+                        "request_id already used with a different message text",
+                        code="request_id_conflict",
+                    )
+                return _json(prev_payload, status=prev_status)
+
+        wait_param = request.query.get("wait")
+        wait = body.get("wait", True) if wait_param is None else wait_param.lower() not in ("0", "false", "no")
+
+        if not wait:
+            async def _run_turn() -> None:
+                try:
+                    await agent.query(text)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    _logger.warning("background query failed for %s: %s", agent_id, exc)
+
+            task = asyncio.create_task(_run_turn())
+            background_tasks.add(task)
+            task.add_done_callback(background_tasks.discard)
+            payload = {"status": "accepted"}
+            if req_id:
+                payload["request_id"] = req_id
+                _remember_request(agent_id, req_id, text, payload, 202)
+            return _json(payload, status=202)
+
+        result: TurnResult = await agent.query(text)   # 等待回合结果
         # message_id = 本回合首条挂树消息（query 驱动的回合即该 USER 消息）；
         # 空 turn（挂树前被阻断）无消息可指，退化为空串
         message_id = result.turn.message_ids[0] if result.turn.message_ids else ""
-        return _json({"message_id": message_id, "final_text": result.final_text})
+        payload = {"message_id": message_id, "final_text": result.final_text}
+        if req_id:
+            _remember_request(agent_id, req_id, text, payload, 200)
+        return _json(payload)
 
     async def _list_agents(request: web.Request) -> web.Response:
+        active_filter = request.query.get("active")
+        want_active: bool | None = None
+        if active_filter is not None:
+            low = active_filter.lower()
+            if low in ("true", "1"):
+                want_active = True
+            elif low in ("false", "0"):
+                want_active = False
+            else:
+                return _error(400, "active query must be true or false", code="invalid_query")
         # 名录懒读共享辅助（与 repl /agents 同口径）；mtime 转 ISO 字符串输出
         items = []
         for rec in _list_agent_records(runtime):
+            if want_active is not None and bool(rec["active"]) is not want_active:
+                continue
             pool_meta = runtime._agent_pool.get(rec["agent_id"], {})
             items.append({
                 "agent_id": rec["agent_id"],
@@ -262,16 +608,29 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
         agent = await _resolve_agent(runtime, request.match_info["agent_id"])
         if isinstance(agent, web.Response):
             return agent
+        before = request.query.get("before")
+        limit_raw = request.query.get("limit")
+        limit: int | None = None
+        if limit_raw is not None:
+            try:
+                limit = int(limit_raw)
+                if limit < 1:
+                    raise ValueError("limit must be positive")
+            except ValueError:
+                return _error(400, "limit must be a positive integer", code="invalid_limit")
         # 当前 head 上溯链（渲染对话用），输出按时间正序（根 → head）
-        chain: list[Message] = []
-        mid = agent.current_head_id
-        while mid is not None:
-            msg = agent._messages.get(mid)
-            if msg is None:
-                break   # 孤儿链断点：到断点即终止（与 _assemble_context 同口径）
-            chain.append(msg)
-            mid = msg.parent_id
-        return _json([to_record(m) for m in reversed(chain)])
+        chain = _message_chain(agent)
+        if before:
+            idx = next((i for i, m in enumerate(chain) if m.id == before), None)
+            if idx is None:
+                return _error(404, f"unknown before message_id: {before!r}", code="unknown_message")
+            chain = chain[:idx]
+        has_more = False
+        if limit is not None and len(chain) > limit:
+            chain = chain[-limit:]
+            has_more = True
+        headers = {"X-Has-More": "true" if has_more else "false"} if (limit is not None or before) else None
+        return _json([to_record(m) for m in chain], headers=headers)
 
     async def _stream(request: web.Request) -> web.StreamResponse:
         agent = await _resolve_agent(runtime, request.match_info["agent_id"])
@@ -279,7 +638,8 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
             return agent
         resp = web.StreamResponse(status=200, headers={
             "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
         })
         await resp.prepare(request)
         # 钩子订阅 → SSE 事件的转发桥：handler 是同步纯观察（put_nowait 不
@@ -290,23 +650,44 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
 
         def _on_delta(host: Agent, delta: ProviderDelta) -> ProviderDelta:
             # 正文与思考各自成事件流：text → event:delta，thinking → event:thinking；
-            # 事件负载带 message_id（agent 预铸的本 assistant 消息 id）供前端按行归位
+            # 其它流式增量（如 tool_use / tool_delta）走 event:tool_delta
             if delta.kind == "text" and delta.text:
                 queue.put_nowait(("delta", {"message_id": delta.message_id,
                                             "text": delta.text}))
             elif delta.kind == "thinking" and delta.text:
                 queue.put_nowait(("thinking", {"message_id": delta.message_id,
                                                "text": delta.text}))
+            elif delta.kind not in ("text", "thinking"):
+                queue.put_nowait(("tool_delta", {
+                    "message_id": delta.message_id,
+                    "kind": delta.kind,
+                    "content_index": delta.content_index,
+                    "text": delta.text,
+                }))
             return delta
 
         def _on_append(host: Agent, msg: Message) -> Message:
             queue.put_nowait(("message", to_record(msg)))
             return msg
 
+        def _on_before_turn(host: Agent, turn: TurnContext) -> TurnContext:
+            queue.put_nowait(("status", {"state": "running"}))
+            return turn
+
+        def _on_turn_abort(host: Agent, turn: TurnContext) -> TurnContext:
+            queue.put_nowait(("status", {"state": "aborted"}))
+            return turn
+
         def _on_turn(host: Agent, turn: TurnContext) -> TurnContext:
             # after_turn dispatch 时 TurnResult 尚未组装，复用同一聚合函数
-            # 现场取 status
-            queue.put_nowait(("turn_end", {"status": build_turn_result(turn, host).status}))
+            # 现场取 status，并顺带推送最新 head 与上下文占用估计
+            result = build_turn_result(turn, host)
+            queue.put_nowait(("turn_end", {
+                "status": result.status,
+                "aborted": bool(getattr(turn, "aborted", False)),
+                "head": host.current_head_id,
+                "usage": _context_usage_dict(host),
+            }))
             return turn
 
         def _on_destroy(host: Agent, _value: object = None) -> None:
@@ -314,8 +695,22 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
 
         agent.hooks.on_provider_delta["_turn"](_on_delta, by=owner)   # 只看主 Turn 流式
         agent.hooks.on_turn_append(_on_append, by=owner)
+        agent.hooks.before_turn(_on_before_turn, by=owner)
+        agent.hooks.on_turn_abort(_on_turn_abort, by=owner)
         agent.hooks.after_turn(_on_turn, by=owner)
         agent.hooks.after_destroy(_on_destroy, by=owner)
+
+        # 首帧 ready 基线：forward-only 下重连无需盲猜当前状态
+        queue.put_nowait(("ready", {
+            "agent_id": agent.node_id,
+            "head": agent.current_head_id,
+            "busy": agent.current_turn is not None,
+            "paused": bool(agent.paused),
+            "model_tag": getattr(agent, "model_tag", None),
+            "context_usage": _context_usage_dict(agent),
+            "task_count": len(agent.get_background_tasks()),
+        }))
+
         get_task = asyncio.ensure_future(queue.get())
         try:
             while True:
@@ -337,8 +732,12 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
         finally:
             get_task.cancel()
             for hook_point in (
-                agent.hooks.on_provider_delta, agent.hooks.on_turn_append,
-                agent.hooks.after_turn, agent.hooks.after_destroy,
+                agent.hooks.on_provider_delta,
+                agent.hooks.on_turn_append,
+                agent.hooks.before_turn,
+                agent.hooks.on_turn_abort,
+                agent.hooks.after_turn,
+                agent.hooks.after_destroy,
             ):
                 hook_point.remove_by_owner(owner)
         return resp
@@ -448,6 +847,9 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
             # usage_ratio 是 ContextUsageEstimate 的 @property，asdict 不序列化——补
             cu["usage_ratio"] = (cu["tokens"] / cu["context_window"]
                                  if cu.get("context_window") else None)
+        body["active_turn"] = agent.current_turn is not None
+        body["task_count"] = len(agent.get_background_tasks())
+        body["model_tag"] = getattr(agent, "model_tag", None)
         return _json(body)
 
     async def _tasks(request: web.Request) -> web.Response:
@@ -471,52 +873,204 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
         if isinstance(agent, web.Response):
             return agent
         fmt = request.query.get("format", "jsonl")
-        chain: list[Message] = []
-        mid = agent.current_head_id
-        while mid is not None:
-            msg = agent._messages.get(mid)
-            if msg is None:
-                break
-            chain.append(msg)
-            mid = msg.parent_id
-        chain.reverse()
+        download = request.query.get("download", "").lower() in ("1", "true", "yes")
+        chain = _message_chain(agent)
         if fmt == "md":
             lines = []
             for m in chain:
                 text = "".join(b.text for b in m.content if isinstance(b, TextBlock))
                 lines.append(f"**{m.kind.value}**: {text}")
-            return web.Response(text="\n\n".join(lines), content_type="text/markdown")
-        return _json([to_record(m) for m in chain])
+            headers = (
+                {"Content-Disposition": f'attachment; filename="{agent.node_id}.md"'}
+                if download else None
+            )
+            return web.Response(
+                text="\n\n".join(lines),
+                content_type="text/markdown",
+                headers=headers,
+            )
+        headers = (
+            {"Content-Disposition": f'attachment; filename="{agent.node_id}.json"'}
+            if download else None
+        )
+        return _json([to_record(m) for m in chain], headers=headers)
 
     async def _tree(request: web.Request) -> web.Response:
         agent = await _resolve_agent(runtime, request.match_info["agent_id"])
         if isinstance(agent, web.Response):
             return agent
-        # 整棵消息树（含分支/多根/孤儿断点），head 标记当前头
+        # 整棵消息树（含分支/多根/孤儿断点），head 标记当前头，active 标记当前祖先链
         children: dict[str | None, list[str]] = {}
         for mid in agent._messages:
             parent = agent._messages[mid].parent_id
             children.setdefault(parent, []).append(mid)
 
+        active_ids: set[str] = set()
+        cursor = agent.current_head_id
+        while cursor is not None and cursor in agent._messages and cursor not in active_ids:
+            active_ids.add(cursor)
+            cursor = agent._messages[cursor].parent_id
+
         def build(mid: str) -> dict:
             m = agent._messages[mid]
-            # 分叉预览：首条文本/思考块的截断摘要（树子页与记录视图的分叉
-            # 折叠卡共用；结构化块计占位符）
+            # 分叉预览：首条文本/思考块的截断摘要（树子页与记录视图共用）
             parts = []
+            tool_calls = []
             for b in m.content:
+                if getattr(b, "type", None) == "tool_call" and getattr(b, "name", None):
+                    tool_calls.append(str(b.name))
                 parts.append(getattr(b, "text", None) or getattr(b, "thinking", None)
                              or f"[{b.type}]")
-            preview = " ".join(p for p in parts if p).replace("\n", " ")[:80]
-            return {"id": mid, "kind": m.kind.value,
-                    "head": mid == agent.current_head_id,
-                    "preview": preview,
-                    "children": [build(c) for c in children.get(mid, [])]}
+            preview = " ".join(p for p in parts if p).replace("\n", " ")[:120]
+            ts = getattr(m, "timestamp", None)
+            ts_str = ts.isoformat() if hasattr(ts, "isoformat") else (str(ts) if ts else None)
+            tool_status = getattr(m, "tool_status", None)
+            status_val = tool_status.value if hasattr(tool_status, "value") else tool_status
+            return {
+                "id": mid,
+                "parent_id": m.parent_id,
+                "kind": m.kind.value,
+                "head": mid == agent.current_head_id,
+                "active": mid in active_ids,
+                "turn_end": bool(getattr(m, "turn_end", False)),
+                "tool_status": status_val,
+                "tool_calls": tool_calls,
+                "timestamp": ts_str,
+                "preview": preview,
+                "children": [build(c) for c in children.get(mid, [])],
+            }
 
         roots = [mid for mid in agent._messages
                  if agent._messages[mid].parent_id is None
                  or agent._messages[mid].parent_id not in agent._messages]
         return _json({"head": agent.current_head_id,
                       "roots": [build(r) for r in roots]})
+
+    async def _debug_get(request: web.Request) -> web.Response:
+        agent = await _resolve_agent(runtime, request.match_info["agent_id"])
+        if isinstance(agent, web.Response):
+            return agent
+        include_private = request.query.get("private", "false").lower() in ("true", "1", "yes")
+        watch_exprs = request.query.getall("watch", [])
+        return _json(_inspect_agent_debug(
+            agent,
+            include_private=include_private,
+            watch_exprs=watch_exprs,
+        ))
+
+    async def _debug_patch(request: web.Request) -> web.Response:
+        agent = await _resolve_agent(runtime, request.match_info["agent_id"])
+        if isinstance(agent, web.Response):
+            return agent
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            return _error(400, "request body must be a JSON object", code="invalid_json")
+        if not isinstance(body, dict):
+            return _error(400, "request body must be a JSON object", code="invalid_json")
+        key = body.get("key")
+        if not isinstance(key, str) or not key:
+            return _error(400, "key must be a non-empty string", code="invalid_key")
+        op = body.get("op", "set")
+        if op not in ("set", "delete"):
+            return _error(400, "op must be 'set' or 'delete'", code="invalid_op")
+        scope = body.get("scope", "auto")
+        if scope not in ("auto", "state", "state_bag", "extra", "attr"):
+            return _error(400, "invalid scope", code="invalid_scope")
+        value = body.get("value")
+
+        try:
+            if scope == "state":
+                if op == "delete":
+                    del agent.state[key]
+                    return _json({"ok": True, "scope": "state", "key": key, "deleted": True})
+                agent.state[key] = value
+                sv, _, raw_type, r = _debug_serialize(agent.state[key])
+                return _json({"ok": True, "scope": "state", "key": key, "value": sv, "raw_type": raw_type, "repr": r})
+
+            if scope == "state_bag":
+                bag_name = body.get("bag")
+                raw_bags = agent.__dict__.get("_state_bags")
+                if not isinstance(bag_name, str) or not isinstance(raw_bags, dict) or bag_name not in raw_bags:
+                    return _error(404, f"unknown state bag: {bag_name!r}", code="unknown_state_bag")
+                bag = raw_bags[bag_name]
+                if op == "delete":
+                    del bag[key]
+                    return _json({"ok": True, "scope": "state_bag", "bag": bag_name, "key": key, "deleted": True})
+                bag[key] = value
+                sv, _, raw_type, r = _debug_serialize(bag[key])
+                return _json({"ok": True, "scope": "state_bag", "bag": bag_name, "key": key, "value": sv, "raw_type": raw_type, "repr": r})
+
+            if scope == "extra":
+                extra = agent.__dict__.get("_extra")
+                if extra is None:
+                    return _error(404, "agent has no _extra store", code="no_extra")
+                if op == "delete":
+                    extra.pop(key, None)
+                    return _json({"ok": True, "scope": "extra", "key": key, "deleted": True})
+                extra[key] = value
+                sv, _, raw_type, r = _debug_serialize(extra[key])
+                return _json({"ok": True, "scope": "extra", "key": key, "value": sv, "raw_type": raw_type, "repr": r})
+
+            # scope == "attr" 或 "auto"
+            if key in _DEBUG_PROTECTED_ATTRS or (key.startswith("__") and key.endswith("__")):
+                return _error(403, f"attribute {key!r} is protected", code="protected_attr")
+            if key == "paused" and op == "set":
+                if not isinstance(value, bool):
+                    return _error(400, "paused must be a boolean", code="invalid_value")
+                (agent.pause if value else agent.resume)()
+                return _json({"ok": True, "scope": "attr", "key": "paused", "value": bool(agent.paused), "raw_type": "bool", "repr": repr(bool(agent.paused))})
+
+            if op == "delete":
+                if scope == "auto":
+                    agent.delete(key)
+                else:
+                    delattr(agent, key)
+                return _json({"ok": True, "scope": scope, "key": key, "deleted": True})
+
+            if scope == "auto":
+                agent.set(key, value)
+                updated = agent.get(key)
+            else:
+                setattr(agent, key, value)
+                updated = getattr(agent, key)
+            sv, _, raw_type, r = _debug_serialize(updated)
+            return _json({"ok": True, "scope": scope, "key": key, "value": sv, "raw_type": raw_type, "repr": r})
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            return _error(400, f"{type(exc).__name__}: {exc}", code="debug_mutation_failed")
+
+    async def _debug_eval(request: web.Request) -> web.Response:
+        agent = await _resolve_agent(runtime, request.match_info["agent_id"])
+        if isinstance(agent, web.Response):
+            return agent
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            return _error(400, "request body must be a JSON object", code="invalid_json")
+        if not isinstance(body, dict):
+            return _error(400, "request body must be a JSON object", code="invalid_json")
+        ctx = body.get("context", "agent")
+        if ctx not in ("agent", "runtime"):
+            return _error(400, "context must be 'agent' or 'runtime'", code="invalid_context")
+
+        def _run_one(expr: str) -> dict:
+            ok, res = _eval_agent(agent, expr) if ctx == "agent" else _eval_runtime(runtime, expr)
+            if ok:
+                sv, _, raw_type, r = _debug_serialize(res)
+                return {"ok": True, "expr": expr, "context": ctx, "value": sv, "raw_type": raw_type, "repr": r}
+            return {"ok": False, "expr": expr, "context": ctx, "error": str(res)}
+
+        if isinstance(body.get("expressions"), list):
+            items = []
+            for raw in body["expressions"]:
+                if isinstance(raw, str) and raw.strip():
+                    items.append(_run_one(raw.strip()))
+            return _json({"results": items})
+
+        expr = body.get("expr")
+        if not isinstance(expr, str) or not expr.strip():
+            return _error(400, "expr must be a non-empty string", code="invalid_expr")
+        return _json(_run_one(expr.strip()))
 
     async def _agent_patch(request: web.Request) -> web.Response:
         agent = await _resolve_agent(runtime, request.match_info["agent_id"])
@@ -525,26 +1079,29 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
         try:
             body = await request.json()
         except json.JSONDecodeError:
-            return _error(400, "request body must be a JSON object")
+            return _error(400, "request body must be a JSON object", code="invalid_json")
         name = body.get("name") if isinstance(body, dict) else None
         if name is not None and not isinstance(name, str):
-            return _error(400, "name must be a string")
+            return _error(400, "name must be a string", code="invalid_name")
         meta = runtime._agent_pool.setdefault(agent.node_id, {})
         meta["name"] = name
         return _json({"agent_id": agent.node_id, "name": meta.get("name")})
 
+    async def _commands(request: web.Request) -> web.Response:
+        return _json(command_specs())
+
     async def _help(request: web.Request) -> web.Response:
-        return _json({"endpoints": list(SERVE_ENDPOINTS)})
+        return _json({"endpoints": list(SERVE_ENDPOINTS), "commands": command_specs()})
 
     async def _command(request: web.Request) -> web.Response:
         # 共享命令目录执行：web 输入框经此运行任意 repl 指令（与 repl 同源）
         try:
             body = await request.json()
         except json.JSONDecodeError:
-            return _error(400, "request body must be a JSON object")
+            return _error(400, "request body must be a JSON object", code="invalid_json")
         line = body.get("line") if isinstance(body, dict) else None
         if not isinstance(line, str) or not line.startswith("/"):
-            return _error(400, "line must be a slash command (starting with '/')")
+            return _error(400, "line must be a slash command (starting with '/')", code="invalid_command")
         agent = await _resolve_agent(runtime, request.match_info["agent_id"])
         if isinstance(agent, web.Response):
             return agent
@@ -572,13 +1129,29 @@ def _build_app(runtime: Runtime, extra_routes: tuple[tuple[str, str, object], ..
         "GET /agents/<agent-id>/export": ("GET", "/agents/{agent_id}/export", _export),
         "GET /agents/<agent-id>/tree": ("GET", "/agents/{agent_id}/tree", _tree),
         "POST /agents/<agent-id>/command": ("POST", "/agents/{agent_id}/command", _command),
+        "GET /agents/<agent-id>/debug": ("GET", "/agents/{agent_id}/debug", _debug_get),
+        "PATCH /agents/<agent-id>/debug": ("PATCH", "/agents/{agent_id}/debug", _debug_patch),
+        "POST /agents/<agent-id>/debug/eval": ("POST", "/agents/{agent_id}/debug/eval", _debug_eval),
         "PATCH /agents/<agent-id>": ("PATCH", "/agents/{agent_id}", _agent_patch),
+        "GET /commands": ("GET", "/commands", _commands),
         "GET /help": ("GET", "/help", _help),
         "GET /snapshot": ("GET", "/snapshot", _snapshot),
         "GET /healthz": ("GET", "/healthz", _healthz),
     }
     assert tuple(routes) == SERVE_ENDPOINTS, "endpoint registry must correspond one-to-one with SERVE_ENDPOINTS"
-    app = web.Application(middlewares=[_error_middleware])
+    middlewares = [
+        *build_security_middlewares(bind_host=bind_host, auth_token=auth_token),
+        _error_middleware,
+    ]
+    app = web.Application(middlewares=middlewares)
+
+    async def _on_cleanup(_app: web.Application) -> None:
+        for t in list(background_tasks):
+            t.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+
+    app.on_cleanup.append(_on_cleanup)
     for method, path, handler in (*routes.values(), *extra_routes):
         app.router.add_route(method, path, handler)
     return app
@@ -746,8 +1319,12 @@ async def cmd_serve(
         return EXIT_RUNTIME_ERROR
     _install_signal_handlers(runtime)
     # 访问日志与框架 warning 上屏（aiohttp.access 走 stdlib logging）
-    import logging
     logging.basicConfig(level=logging.INFO)
+    if is_wildcard_host(host) and not resolve_auth_token():
+        print(
+            f"warning: binding to {host} without FLOWING_SERVE_TOKEN exposes the HTTP API without auth",
+            file=sys.stderr,
+        )
     # 第 2–10 步：端点注册表建 app（与 SERVE_ENDPOINTS 一一对应），绑定
     # host:port 开始服务，await runtime 阻塞至 shutdown
-    return await _serve_runtime(runtime, _build_app(runtime), host, port)
+    return await _serve_runtime(runtime, _build_app(runtime, bind_host=host), host, port)

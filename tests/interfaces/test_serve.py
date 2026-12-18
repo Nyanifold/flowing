@@ -433,3 +433,263 @@ async def test_command_endpoint_shared(project_ok, persist_dir, monkeypatch):
         assert r3.status_code == 400
     finally:
         await stop_http(handle, EXIT_OK)
+
+
+async def test_commands_and_enriched_endpoints(project_ok, persist_dir, monkeypatch):
+    """GET /commands、GET /agents?active=、messages 分页、tree 扩展字段、
+    POST message 幂等与异步 wait=false 受理。"""
+    handle = await start_http(monkeypatch, serve_mod, cmd_serve, project_ok, persist_dir)
+    try:
+        # GET /commands 与 GET /help 同源
+        cmds = await handle.client.get("/commands")
+        assert cmds.status_code == 200
+        cmd_list = cmds.json()
+        assert any(c["name"] == "messages" and c["scope"] == "agent" for c in cmd_list)
+        hp = (await handle.client.get("/help")).json()
+        assert hp["commands"] == cmd_list
+
+        # 幂等发送：相同 request_id + 相同 text 复放缓存；不同 text 409
+        r1 = await handle.client.post(
+            "/agents/root/message",
+            json={"text": "hello", "request_id": "req-1"},
+        )
+        assert r1.status_code == 200
+        r2 = await handle.client.post(
+            "/agents/root/message",
+            json={"text": "hello", "request_id": "req-1"},
+        )
+        assert r2.status_code == 200 and r2.json() == r1.json()
+        r3 = await handle.client.post(
+            "/agents/root/message",
+            json={"text": "different", "request_id": "req-1"},
+        )
+        assert r3.status_code == 409
+        assert r3.headers.get("X-Error-Code") == "request_id_conflict"
+
+        # 异步受理：?wait=false 立即 202
+        r_async = await handle.client.post(
+            "/agents/root/message?wait=false",
+            json={"text": "async-hello", "request_id": "req-async-1"},
+        )
+        assert r_async.status_code == 202
+        assert r_async.json()["status"] == "accepted"
+        await wait_until(lambda: len(handle.runtime._nodes["root"]._messages) >= 4)
+
+        # messages 分页：limit + before + X-Has-More
+        all_msgs = (await handle.client.get("/agents/root/messages")).json()
+        assert len(all_msgs) >= 4
+        page_r = await handle.client.get("/agents/root/messages?limit=2")
+        assert page_r.status_code == 200
+        assert page_r.headers.get("X-Has-More") == "true"
+        assert [m["id"] for m in page_r.json()] == [m["id"] for m in all_msgs[-2:]]
+        before_r = await handle.client.get(
+            f"/agents/root/messages?before={all_msgs[-1]['id']}&limit=1"
+        )
+        assert before_r.status_code == 200
+        assert before_r.json()[0]["id"] == all_msgs[-2]["id"]
+
+        # GET /agents?active=true
+        active_list = await handle.client.get("/agents?active=true")
+        assert active_list.status_code == 200
+        assert all(item["active"] is True for item in active_list.json())
+
+        # tree 扩展字段：active / parent_id / timestamp / turn_end
+        tr = (await handle.client.get("/agents/root/tree")).json()
+        nodes = [n for root in tr["roots"] for n in _walk(root)]
+        assert all({"parent_id", "active", "timestamp", "turn_end"} <= set(n) for n in nodes)
+        assert any(n["head"] and n["active"] for n in nodes)
+
+        # status 新增字段
+        st = (await handle.client.get("/agents/root/status")).json()
+        assert "active_turn" in st and "task_count" in st
+    finally:
+        await stop_http(handle, EXIT_OK)
+
+
+async def test_sse_ready_and_enriched_turn_end(project_ok, persist_dir, monkeypatch):
+    """SSE 首帧推送 ready 基线，turn_end 带 aborted / head / usage。"""
+    handle = await start_http(monkeypatch, serve_mod, cmd_serve, project_ok, persist_dir)
+    try:
+        events: list[tuple[str, dict]] = []
+        async with handle.client.stream("GET", "/agents/root/stream") as resp:
+            assert resp.status_code == 200
+            current = None
+            post_task = None
+            async for line in resp.aiter_lines():
+                if line.startswith("event: "):
+                    current = line[len("event: "):]
+                elif line.startswith("data: "):
+                    data = json.loads(line[len("data: "):])
+                    events.append((current, data))
+                    if current == "ready" and post_task is None:
+                        post_task = asyncio.create_task(
+                            handle.client.post("/agents/root/message", json={"text": "hi"})
+                        )
+                    elif current == "turn_end":
+                        break
+            if post_task is not None:
+                await post_task
+        names = [n for n, _ in events]
+        assert names[0] == "ready"
+        assert events[0][1]["agent_id"] == "root"
+        assert "busy" in events[0][1] and "paused" in events[0][1]
+        assert "status" in names
+        assert names[-1] == "turn_end"
+        assert {"status", "aborted", "head", "usage"} <= set(events[-1][1])
+    finally:
+        await stop_http(handle, EXIT_OK)
+
+
+async def test_http_security_baseline(project_ok, persist_dir, monkeypatch):
+    """Host 校验、Origin/Fetch-Metadata CSRF 围栏、安全响应头与可选 Bearer 鉴权。"""
+    handle = await start_http(monkeypatch, serve_mod, cmd_serve, project_ok, persist_dir)
+    try:
+        # 默认安全响应头
+        r = await handle.client.get("/healthz")
+        assert r.status_code == 200
+        assert r.headers.get("X-Content-Type-Options") == "nosniff"
+        assert r.headers.get("Referrer-Policy") == "no-referrer"
+        assert r.headers.get("X-Frame-Options") == "DENY"
+
+        # 未知 Host 拒 403
+        bad_host = await handle.client.get("/agents", headers={"Host": "evil.example.com"})
+        assert bad_host.status_code == 403
+        assert bad_host.headers.get("X-Error-Code") == "untrusted_host"
+
+        # 跨站写请求拒 403
+        bad_origin = await handle.client.post(
+            "/agents",
+            json={},
+            headers={"Origin": "https://evil.example.com"},
+        )
+        assert bad_origin.status_code == 403
+        assert bad_origin.headers.get("X-Error-Code") == "origin_mismatch"
+
+        bad_fetch = await handle.client.post(
+            "/agents",
+            json={},
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        assert bad_fetch.status_code == 403
+        assert bad_fetch.headers.get("X-Error-Code") == "cross_site_forbidden"
+    finally:
+        await stop_http(handle, EXIT_OK)
+
+    # 配置 FLOWING_SERVE_TOKEN 时：除 /healthz 外要求 Bearer 鉴权
+    monkeypatch.setenv("FLOWING_SERVE_TOKEN", "secret-tok-123")
+    auth_handle = await start_http(monkeypatch, serve_mod, cmd_serve, project_ok, persist_dir)
+    try:
+        assert (await auth_handle.client.get("/healthz")).status_code == 200
+        unauth = await auth_handle.client.get("/agents")
+        assert unauth.status_code == 401
+        ok = await auth_handle.client.get(
+            "/agents",
+            headers={"Authorization": "Bearer secret-tok-123"},
+        )
+        assert ok.status_code == 200
+    finally:
+        await stop_http(auth_handle, EXIT_OK)
+
+
+async def test_debug_inspect_mutate_and_eval(project_ok, persist_dir, monkeypatch):
+    """GET / PATCH / POST debug 端点：监视与修改 state / state_bag / attr /
+    paused，保护核心字段，支持 agent/runtime 表达式求值与 watch。"""
+    handle = await start_http(monkeypatch, serve_mod, cmd_serve, project_ok, persist_dir)
+    try:
+        agent = await handle.runtime.get_agent("root")
+        agent.register_state("notes")
+
+        # 1. state 读写删
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "state", "key": "mode", "value": "research"},
+        )
+        assert r.status_code == 200 and r.json()["value"] == "research"
+        assert agent.state["mode"] == "research"
+
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "state_bag", "bag": "notes", "key": "count", "value": 3},
+        )
+        assert r.status_code == 200 and r.json()["value"] == 3
+
+        # 2. 自定义属性读写 + paused 通过 pause()/resume() 切换
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "attr", "key": "custom_flag", "value": True},
+        )
+        assert r.status_code == 200 and agent.custom_flag is True
+
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "attr", "key": "paused", "value": True},
+        )
+        assert r.status_code == 200 and agent.paused is True
+
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "attr", "key": "paused", "value": False},
+        )
+        assert r.status_code == 200 and agent.paused is False
+
+        # 3. 保护核心属性不可直写
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "attr", "key": "runtime", "value": None},
+        )
+        assert r.status_code == 403
+        assert r.headers.get("X-Error-Code") == "protected_attr"
+
+        # 4. GET debug + watch + private 开关
+        # flowing Parsable 中 @property（如 state/paused）经 agent. / self. 前缀访问；实例属性摊平顶层
+        dbg = (await handle.client.get(
+            "/agents/root/debug?watch=agent.state.mode&watch=custom_flag"
+        )).json()
+        assert dbg["state"]["mode"] == "research"
+        assert dbg["state_bags"]["notes"]["count"] == 3
+        attr_names = {a["name"] for a in dbg["attributes"]}
+        assert "custom_flag" in attr_names and "paused" in attr_names
+        assert all(not n.startswith("_") for n in attr_names)
+        assert dbg["watches"][0]["ok"] is True and dbg["watches"][0]["value"] == "research"
+        assert dbg["watches"][1]["ok"] is True and dbg["watches"][1]["value"] is True
+
+        dbg_priv = (await handle.client.get("/agents/root/debug?private=true")).json()
+        assert any(a["name"].startswith("_") for a in dbg_priv["attributes"])
+
+        # 5. 删除 state 与自定义属性
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "state", "key": "mode", "op": "delete"},
+        )
+        assert r.status_code == 200 and "mode" not in agent.state
+        r = await handle.client.patch(
+            "/agents/root/debug",
+            json={"scope": "attr", "key": "custom_flag", "op": "delete"},
+        )
+        assert r.status_code == 200 and not hasattr(agent, "custom_flag")
+
+        # 6. eval（agent / runtime / batch / 表达式报错）
+        ev_a = (await handle.client.post(
+            "/agents/root/debug/eval",
+            json={"expr": "node_id", "context": "agent"},
+        )).json()
+        assert ev_a["ok"] is True and ev_a["value"] == "root"
+
+        ev_r = (await handle.client.post(
+            "/agents/root/debug/eval",
+            json={"expr": "self.snapshot().agents|length", "context": "runtime"},
+        )).json()
+        assert ev_r["ok"] is True and ev_r["value"] >= 1
+
+        ev_batch = (await handle.client.post(
+            "/agents/root/debug/eval",
+            json={"expressions": ["agent.paused", "1 / 0"], "context": "agent"},
+        )).json()
+        assert len(ev_batch["results"]) == 2
+        assert ev_batch["results"][0]["ok"] is True
+        assert ev_batch["results"][1]["ok"] is False
+
+        # 7. ghost agent 仍返回 404
+        assert (await handle.client.get("/agents/ghost/debug")).status_code == 404
+    finally:
+        await stop_http(handle, EXIT_OK)
