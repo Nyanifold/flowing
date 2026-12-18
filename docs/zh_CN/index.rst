@@ -228,7 +228,7 @@ Flowing
 
 - :doc:`入门教程 <beginner-tutorial/index>`：面向 Agent 系统开发的初学者；
 - :doc:`详细教程 <tutorial/index>`：从快速上手到核心机制与运维；
-- :doc:`精简参考 <flowing-ref/index>`：四篇覆盖整个框架，适合查阅；
+- :doc:`精简参考 <flowing-ref/index>`：六篇介绍核心概念、定义写作、运行管理、能力扩展与应用编写；
 - :doc:`API 参考 <api>`：按模块组织的公开 API。
 
 项目说明

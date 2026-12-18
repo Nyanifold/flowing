@@ -5,36 +5,35 @@
 <p align="center">
   <a href="https://flowing-agent.readthedocs.io/zh_CN/index.html"><img src="https://img.shields.io/readthedocs/flowing-agent/latest" alt="文档"></a>
   <a href="https://pypi.org/project/flowing-agent/"><img src="https://img.shields.io/pypi/v/flowing-agent?cacheSeconds=300" alt="PyPI 版本"></a>
-  <img src="https://img.shields.io/badge/python-%E2%89%A53.13-blue" alt="Python ≥ 3.13">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
 <p align="center">
   <a href="README.md"><strong>English</strong></a> | <strong>中文</strong>
 </p>
 
-**Flowing** 是一个面向复杂交互的轻量级、可扩展 Agent 运行时框架（Python ≥ 3.13）。它将单个智能体的全部定义收敛于一份 `.fya` 声明文件，将多个智能体的承载与组织交由一个可嵌入的运行时，并借助插件、Composable 与钩子开放行为扩展。消息与状态自动持久化，历史以可细粒度编辑的消息树组织。接入可按需展开：从一个 `.fya` 文件与 REPL 起步，逐步引入工具、子智能体、插件、Composable 与状态持久化，直至将运行时嵌入宿主应用。框架核心仅负责消息流转、错误分类与钩子点分发；重试、压缩与审批等策略以 Composable 或插件形式按需挂载。
+<p align="center">
+  <a href="#安装">安装</a> ·
+  <a href="#示例">示例</a> ·
+  <a href="#能力与扩展">能力与扩展</a> ·
+  <a href="#文档与-llm-指南">文档</a> ·
+  <a href="llms.zh.md">LLM 指南</a>
+</p>
+
+**Flowing** 是一个面向复杂交互的轻量级 Python Agent 运行时框架。核心只负责消息流转、错误分类、钩子分发与持久化；重试、压缩、审批等策略都以 Composable 或插件形式按需挂载。
+
+它把单个 Agent 的完整定义放在一份 `.fya` 文件里，把多个 Agent 的托管与组织交给可嵌入的 `Runtime`。编排逻辑直接用普通 Python 编写。
 
 ![Flowing 系统架构与运行机制](assets/flowing-architecture.svg)
 
-## 它适合谁
-
-- **需要频繁审查、改动智能体的定义与逻辑**：声明、setup、钩子与类内逻辑都在同一份 `.fya` 文件里，工具与子智能体的绑定、可见性也逐条写在声明中，审阅时一眼看清它能用什么、模型能看见什么，改动不必在多个装配点之间往返；
-- **希望把业务逻辑写进智能体本身**：智能体可自由定义属性与状态，钩子在各时点执行注入的代码——除接受、拦截或改写传入对象外，还会读写属性、更新状态、记录审计、查询缓存、向外部系统询问；
-- **希望自己决定重试、压缩与审批这类策略**：核心只做消息流转、错误分类与钩子分发，这些策略以可读的 Composable 或插件外挂，可照抄、可改，也可以不启用；
-- **希望以渐进式的路径构造智能体系统**：起步只需一个 `.fya` 加一份模型配置即可运行；此后每向复杂走一步——工具与子智能体、钩子逻辑、持久化状态、多智能体编排、嵌入宿主——都是在同一份 `.fya` 与普通 Python 代码上逐级累加，不引入新的机制层，也不需要更换工作方式；
-- **需要把智能体嵌进既有进程，并自己写编排**：运行时是普通对象，持对象图，组织、共享依赖与下游编排都在普通 Python 代码里完成；
-- **需要会话与状态跨运行延续，并能在事后编辑历史**：消息与状态自动持久化、恢复即重放；历史是消息树，可在任意消息上开分支、改写或裁剪。
-
-这些需求并不指向某一种特定的应用形态：在 Flowing 中，编排逻辑就是普通的 Python 代码，顺序、分支与并发都由语言本身表达。因此，作为一个基础运行时框架，它可以用来构建编程、教育、电商、陪伴等各类智能体或多智能体系统，也可以用来开展多智能体交互实验。
-
 ## 核心特性
 
-- **语义自包含的智能体声明**：一个智能体的描述、模型意图、系统提示词、工具与子智能体、提供与注入的对象、下游插件所需的字段（如技能列表、联系目录）、钩子与 Composable 调用，均定义于同一个 `.fya` 文件，装配代码集中在其 `setup()` 中。同一工具、子智能体或技能只需定义一次，即可被多个智能体绑定为不同的模型视图，且注册不等于模型可见。因此，审阅单个智能体只需通读一个文件，无需在多个装配点之间往返。
-- **可承载、可嵌入的运行时**：运行时是普通 Python 对象，可嵌入任意宿主程序。它承担多智能体的承载与组织，覆盖挂载、按 id 取用、恢复、销毁与归档；宿主或任一智能体均可从中获取子智能体，用于下游编排。数据库连接、索引等共享依赖在运行时上提供，并可注入任意深度的智能体。
-- **插件、Composable 与钩子**：插件将整套扩展封装为可分发的单元，发布后可在其它项目中安装启用；工具、子智能体类型、技能与模型适配器同样可打包供其它项目引用。Composable 是更细粒度的复用单元：它是一个普通函数，将一段策略注入指定智能体，既可通过不同参数复用，也可在同一智能体内叠加。钩子挂载在消息循环的各个时点上，覆盖生命周期、回合、消息、模型调用、工具执行与子智能体各族；每个智能体均可自由定义自己的属性，并拥有自己的状态与运行逻辑。钩子函数在这些时点执行注入的代码：除接受、拦截或改写传入对象外，还可读写这些属性、更新状态、记录审计、查询缓存、向外部系统询问，等等。
-- **消息与状态的自动持久化**：消息与状态自动落盘，进程崩溃后经重放重建。默认后端为 json/jsonl 文件，持久化后端可替换。待办事项、目标、Cron 计划、危险操作次数记录等需要跨运行保留的属性，声明为智能体的状态即可，其余由框架统一管理。
-- **树状的消息结构**：对话历史以消息树组织。切换游标即可开出平行分支，旧分支完整保留；历史支持插入、分支、删除、改写与重挂五种操作，改动同样自动持久化。消息记录的结构因此可以自由组织与编辑。
-- **内建的验证入口**：内置一次性 CLI、REPL、HTTP 服务与 Web 前端。即使前端还没搭好，自己搭建的智能体或智能体系统也能通过内建的入口直接用于演示、测试与验证。
+- **一份 `.fya` 说清一个 Agent**：描述、模型标签、系统提示词、工具与子 Agent 绑定、依赖注入、`setup()`、钩子和 Composable 调用都集中在同一个文件里。审阅或改动时不必在多个文件间来回翻；注册了工具或子 Agent 也不代表模型可见，绑定和可见性逐条写明。
+- **可嵌入的 Runtime**：`Runtime` 是普通 Python 对象，可嵌入任意宿主进程，负责挂载、按 ID 取用、恢复、销毁和归档多个 Agent。数据库连接、索引等共享资源挂在 Runtime 上，按作用域注入任意深度的 Agent。
+- **业务状态与钩子写在 Agent 内部**：Agent 可以自由定义属性、持久状态和运行逻辑。钩子挂载在消息循环的关键时点（生命周期、回合、消息、模型调用、工具执行、子 Agent），除了放行、拦截或改写对象，还可以读写属性、更新状态、记录审计、查询缓存或调用外部服务。
+- **策略按需挂载，不绑死核心**：插件打包跨项目复用的能力；Composable 是作用于单个 Agent 的普通函数，可以带不同参数复用或叠加。内置策略都只是可读的参考实现，你可以照抄、改写，或者直接不用。
+- **消息与状态自动持久化**：消息与状态自动落盘（默认 json/jsonl，后端可替换），进程重启后经重放恢复。历史采用消息树结构，移动游标即可开出平行分支，并支持插入、分支、删除、改写、重挂等细粒度编辑。
+- **内置运行与调试入口**：自带一次性 CLI、REPL、调试 REPL、HTTP API、Web 前端与冒烟测试命令。即使还没写自己的前端，也能直接运行、演示和排查项目。
 
 ## 安装
 
@@ -44,16 +43,16 @@ pip install flowing-agent
 
 ## 示例
 
-这个示例把两个专用决策 Agent 嵌入 Python 应用：每个玩家返回结构化的产量选择，宿主并发查询两者并计算结果。游戏规则刻意保持简单，重点是可复用声明、live Agent 对象、实例级钩子与 Composable，以及由普通 Python 编排的可嵌入 Runtime。
+下面把两个玩家 Agent 嵌入普通 Python 程序：它们各自返回结构化的产量选择，宿主并发查询两者并计算收益。规则刻意保持简单，用来展示 Flowing 的几个核心用法。
 
-新建一个项目目录，并创建 `player.fya`、`main.py` 和 `model-tags.yaml`。
+新建项目目录，放入 `player.fya`、`main.py` 和 `model-tags.yaml`。
 
-`player.fya` 定义一个可复用的玩家声明：
+**`player.fya`**：一个可复用的玩家定义，把提示词、输出契约、启动逻辑、实例属性、钩子和 Composable 放在一起。
 
 ```python
 description: "A player in a two-player Production Competition Game."
-model_tag: default
-output:
+model_tag: default        # 只写逻辑标签，不绑定具体 Provider 或凭证
+output:                   # 结构化输出契约，供校验 Composable 复用
   quantity:
     type: integer
     enum: [3, 4]
@@ -78,9 +77,11 @@ from flowing.message import MessageKind
 
 
 async def setup(self, player: str):
+    # 按需挂载策略：可重试错误退避重发、输出不合规时 steer 引导修正
     use_retry(self)
     use_validate_turn_result(self, on_fail="steer", max_retries=2)
 
+    # 每个挂载实例拥有独立的属性
     self.player = player
     self.requests = 0
 
@@ -93,12 +94,11 @@ async def setup(self, player: str):
             )
         return msg
 
+    # 实例级钩子：只在当前 Agent 的消息入队时触发
     self.hooks.on_enqueue(log_request)
 ```
 
-声明将提示词、输出契约、启动逻辑、实例成员、钩子和 Composable 策略收拢在一起。`use_retry()` 处理可重试的 Provider 异常；`use_validate_turn_result()` 可以通过 steer 引导无效的结构化响应修正。钩子分别作用于每个挂载实例，只更新该实例自己的 `requests` 成员。
-
-`main.py` 将同一声明挂载两次，并把 Runtime 嵌入普通 Python 宿主：
+**`main.py`**：把同一份定义挂载两次，在普通 Python 里并发调用并直接读写实例属性。
 
 ```python
 import asyncio
@@ -116,6 +116,7 @@ def payoff(q_a: int, q_b: int) -> tuple[int, int]:
 async def main() -> Runtime:
     runtime = Runtime()
     runtime.set_model_tags("@/model-tags.yaml")
+    # 同一份 .fya 挂载为两个独立实例，传入各自的初始化参数
     await runtime.mount("@/player.fya", agent_id="player-a", player="A")
     await runtime.mount("@/player.fya", agent_id="player-b", player="B")
     return runtime
@@ -123,10 +124,12 @@ async def main() -> Runtime:
 
 if __name__ == "__main__":
     async def _run():
+        # launch() 执行 main() 并返回 Runtime，此后由宿主完全接管
         runtime = await launch(str(Path(__file__).resolve().parent))
         try:
             a = await runtime.get_agent("player-a", strict=True)
             b = await runtime.get_agent("player-b", strict=True)
+            # 直接用普通 Python 做并发编排
             result_a, result_b = await asyncio.gather(
                 a.query("Choose your production quantity: 3 or 4."),
                 b.query("Choose your production quantity: 3 or 4."),
@@ -135,6 +138,7 @@ if __name__ == "__main__":
             q_b = json.loads(result_b.final_text)["quantity"]
             profit_a, profit_b = payoff(q_a, q_b)
 
+            # 宿主可直接读写运行中 Agent 的实例属性
             a.last_profit = profit_a
             b.last_profit = profit_b
             print(f"Player A: quantity={q_a}, profit={a.last_profit}")
@@ -146,16 +150,31 @@ if __name__ == "__main__":
     asyncio.run(_run())
 ```
 
-`main()` 是项目的装配入口：它创建、配置并**返回一个 Runtime**。`launch()` 导入并等待 `main()`，随后把这个 Runtime 返回给外部调用方。此后，宿主可以像使用普通 Python 对象一样直接使用它：通过 `get_agent()` 取得 live Agent，查询或更新这些对象，并用 `asyncio` 和应用逻辑自由编排。两次挂载拥有独立的属性、钩子和历史。这种嵌入模式既能承载产品中的领域专用 Agent，也能搭建可控的多智能体研究实验，无需引入工作流 DSL。
+<details>
+<summary>首次运行前：配置 <code>luna</code> Model 与凭证（展开查看）</summary>
 
-`model-tags.yaml` 将查询标签 `default` 映射到 Model 条目 `luna`：
+`default` 会按 `model-tags.yaml` → 共享 `models.yaml` → 共享 `providers.yaml` 的链路解析（共享配置默认位于 `~/.flowing`）：
+
+```console
+export OPENROUTER_API_KEY='<your key>'
+
+# 添加 Provider（api_key 填 env.OPENROUTER_API_KEY，只存引用）
+flowing-config providers add
+
+# 添加名为 luna 的 Model 条目（选择 openrouter 与目标模型 ID，如 openai/gpt-6-luna）
+flowing-config models add
+```
+
+完整交互提示见 [Hello Flowing 配置说明](examples/hello-flowing/README.md#configure-the-luna-model) 或 [Guessing Game 配置说明](examples/guessing-game/README.md#configure-the-luna-model)。
+
+</details>
+
+**`model-tags.yaml`**：配置好 `luna` 后，在项目里只需把逻辑标签 `default` 映射到它（无需写入 Provider 或凭证）。
 
 ```yaml
 tags:
   default: luna
 ```
-
-标签本身不携带 Provider 信息：`default` 解析到 `luna`，再由条目分别指定 Provider 和 API 模型 ID。Provider 与 Model 的逐步配置见 [Hello Flowing](examples/hello-flowing/README.md#configure-the-luna-model) 或 [Guessing Game](examples/guessing-game/README.md#configure-the-luna-model)。
 
 在项目目录运行：
 
@@ -169,53 +188,73 @@ Player B: quantity=4, profit=16
 Joint profit: 32
 ```
 
-具体选择由模型决定，因此数量与收益可能不同。逐步讲解见[完整示例](examples/product-competition-game/)。
+这个短示例直接对应了 Flowing 的几个核心设计：
 
-[examples 目录](examples/)按渐进顺序提供三个项目：[Hello Flowing](examples/hello-flowing/) 介绍项目装配、参数注入、`setup()` 与持久化；[Guessing Game](examples/guessing-game/) 展示插件、Peer 消息和相互独立的 Agent 历史；[Production Competition Game](examples/product-competition-game/) 展示如何以可复用声明和 live Agent 对象支撑普通 Python 编排，并服务于专用智能体产品与研究项目。
+- **声明自包含**：`player.fya` 同时定义输出契约、系统提示词、策略挂载（`use_retry`、`use_validate_turn_result`）与实例钩子（`on_enqueue`）。
+- **实例隔离**：同一份定义挂载出 `player-a` 与 `player-b`，各自拥有独立的 `player`、`requests`、钩子与消息历史。
+- **普通 Python 编排**：`main()` 组装并返回 `Runtime`，宿主直接用 `get_agent()`、`asyncio.gather()` 和常规属性读写驱动协作。
 
-## 进一步
+不写宿主代码时，同一个项目也可以直接用 CLI 跑起来调试：
 
-- **能力接入**：`tools:` 声明内置工具、MCP 服务，或将 shell 命令与 HTTP 接口声明为工具；自定义逻辑经 `ScriptTool` 实现。
-- **多智能体**：`subagents:` 声明子智能体类型，编排者依据自动生成的目录路由派单；也可以在代码中直接创建子 Agent 并行执行。`PeersPlugin` 则让同一 Runtime 中的 Agent 通过 `peers:` 目录和消息队列定向交互。
-- **运行介入**：在钩子点挂载 handler——工具执行前拦截待审批、回合收尾时审计、Provider 出错时换模型重试。内置的 `use_retry` / `use_compact` 即按此模式实现，可直接参考改写。
-- **运行方式**：REPL、一次性 CLI、纯 HTTP API、内置 Web 前端、CI 冒烟测试等八个子命令，同一个项目无需改动即可用任意方式运行。
-- **嵌入宿主**：`launch()` 返回的 Runtime 由宿主持有，输入走 `query` / `message` / `steer`，输出经钩子订阅（流式输出、完成通知、调用拦截）。
+```console
+flowing repl .   # 交互式 REPL；也支持 run / cli / repl-debug / serve / web / test / compile
+```
 
-### 内置插件与 Composable
+> 模型的具体选择会随运行变化。完整分步说明见 [examples/product-competition-game/](examples/product-competition-game/)。
 
-插件与 Composable 是随包发布的可复用扩展，默认均不启用。插件经 `runtime.install()` 注册工具、可注入服务等 Runtime 级能力；插件若提供配套 `use_xxx(self)`，再在 `setup()` 中完成 Agent 级启用，所需工具仍须显式绑定。独立 Composable 是普通函数 `use_xxx(agent, ...)`，无需 Runtime 安装即可为单个 Agent 挂载行为。Composable 可以叠加，其实现也可复制到应用层改写为所需策略。
+### 更多示例
+
+[examples/](examples/) 按复杂度递增提供三个项目：
+
+1. [Hello Flowing](examples/hello-flowing/)：项目装配、参数注入、`setup()` 与持久化；
+2. [Guessing Game](examples/guessing-game/)：插件、Peer 消息与彼此独立的 Agent 历史；
+3. [Production Competition Game](examples/product-competition-game/)：可复用声明与普通 Python 多智能体编排。
+
+## 能力与扩展
+
+- **工具与能力绑定**：在 `tools:` 中声明内置工具、MCP 服务，或把 shell 命令与 HTTP 接口声明为工具；自定义逻辑用 `ScriptTool` 实现。
+- **多智能体协作**：在 `subagents:` 声明子 Agent 类型后，由模型按自动生成的目录路由委派；也可以用 Python 直接创建并并发执行，或通过 `PeersPlugin` 按 `peers:` 目录做定向消息交互。
+- **宿主嵌入与介入**：宿主持有 `launch()` 返回的 `Runtime`，输入走 `query` / `message` / `steer`，输出与审批通过钩子订阅。
+- **CLI 运行模式**：`flowing <subcommand> [<path>]` 提供 `run`、`repl`、`cli`、`repl-debug`、`serve`、`web`、`test`、`compile` 八个子命令，同一份项目无需改动即可切换运行形态。
+
+<details>
+<summary>展开查看随包内置的插件与 Composable</summary>
+
+所有内置插件与 Composable 默认**均不启用**。插件通过 `runtime.install()` 注册 Runtime 级能力；若提供配套 `use_xxx(self)`，再在目标 Agent 的 `setup()` 中启用并显式绑定所需工具。独立 Composable 直接在 `setup()` 中调用，可叠加，也可复制改写为项目自有策略。
 
 | 插件 | 作用 |
 | --- | --- |
-| `skills` | 按名加载一段提示词：`skills:` 声明可用技能清单，LLM 经 `skill-load` 工具加载详细执行指南。 |
-| `comm` | 进程内通信总线：点对点信号（`send` / `request` / `reply`）与发布-订阅事件（`publish` / `subscribe`）两条通道，供 Agent、UI 与应用层代码协作。 |
-| `peers` | 同一 Runtime 内 Agent 的定向交互：注册 `query-peer` / `message-peer` / `steer-peer`，按 `peers:` 目录限制可联系的对象。 |
-| `cron` | 逐 Agent 的定时任务：`schedule` / `unschedule` / `jobs` 随 Agent 存续，LLM 经 `schedule-cron` / `manage-cron` 调度，到点经 `on_cron_trigger` 钩子投递。 |
-| `workflow` | 规则性编排：继承 `Workflow` 用 Python 显式写出分支、循环与并行/串行步骤，绑定 `run-workflow` 工具以按路径启动工作流。 |
-| `clipboard` | 文件区段的剪切 / 复制 / 粘贴（`clipboard-cut` / `clipboard-copy` / `clipboard-paste`），用于跨文件搬运代码段。 |
+| `skills` | 按名加载提示词段：`skills:` 声明目录，模型经 `skill-load` 工具按需加载指南。 |
+| `comm` | 进程内通信总线：提供点对点信号（`send` / `request` / `reply`）与发布-订阅事件（`publish` / `subscribe`）。 |
+| `peers` | 同一 Runtime 内的定向交互：注册 `query-peer` / `message-peer` / `steer-peer`，受 `peers:` 目录约束。 |
+| `cron` | 逐 Agent 定时任务：模型经 `schedule-cron` / `manage-cron` 调度，到点经 `on_cron_trigger` 钩子投递。 |
+| `workflow` | 规则性编排：继承 `Workflow` 用 Python 写出分支、循环与并发步骤，经 `run-workflow` 工具按路径启动。 |
+| `clipboard` | 文件区段的剪切 / 复制 / 粘贴（`clipboard-cut` / `clipboard-copy` / `clipboard-paste`）。 |
 
 | Composable | 作用 |
 | --- | --- |
-| `use_retry` | LLM 调用抛出可重试异常时按退避模型等待后重发，至成功或达到次数上限。 |
-| `use_compact` | 请求后触发：上下文占用超阈值时让模型把当前对话压缩为交接摘要，摘要作为新根开新链。 |
-| `use_auto_compact` | 请求前触发：保留链头与链尾的原始消息，中段压缩为一条消息，本次请求携压缩后上下文发出。 |
-| `use_system_reminder` | 每个逻辑回合开始前注入一条系统提醒（当前时间、目录、任务状态等），随批次挂树并持久化。 |
-| `use_prompt_until` | 回合收尾运行断言，不成立时以 steer 消息导向下一个回合续跑。 |
-| `use_validate_turn_result` | 按显式 schema 或 Agent 的 `output` 校验最终回复 JSON；同回合 steer 修复（默认不限次数）、告警或抛错；有限修复次数耗尽时回合以 error 结束。 |
-| `use_validate_enqueued_message` | 按 kind、source 或谓词过滤入站消息，并按显式 schema 或 Agent 的 `input` 校验其文本或结构化数据；不合规时拒绝入队、告警或抛错。 |
+| `use_retry` | 可重试的 LLM 调用失败时按退避策略重发，直到成功或达到上限。 |
+| `use_compact` | 请求后触发：上下文超阈值时生成交接摘要并开新链。 |
+| `use_auto_compact` | 请求前触发：保留链头与链尾消息，将中段压缩为一条消息后发请求。 |
+| `use_system_reminder` | 每个逻辑回合前注入系统提醒（时间、目录、任务状态等），随批次持久化。 |
+| `use_prompt_until` | 回合收尾运行断言；未通过时用 steer 导向下一回合继续。 |
+| `use_validate_turn_result` | 按显式 schema 或 `output` 校验最终回复 JSON；支持同回合 steer 修复、告警或抛错。 |
+| `use_validate_enqueued_message` | 按 kind、source 或谓词过滤入站消息并校验 schema；不合规时拒绝入队、告警或抛错。 |
 
-## 文档
+</details>
 
-- [入门教程](https://flowing-agent.readthedocs.io/zh_CN/beginner-tutorial/)：面向 Agent 系统开发的初学者；
-- [详细教程](https://flowing-agent.readthedocs.io/zh_CN/tutorial/)：从快速上手到核心机制与运维；
-- [精简参考](https://flowing-agent.readthedocs.io/zh_CN/flowing-ref/)：四篇覆盖整个框架，适合查阅；
-- [API 参考](https://flowing-agent.readthedocs.io/zh_CN/api.html)：按模块组织的公开 API。
+## 文档与 LLM 指南
+
+- **刚接触 Agent 开发**：[入门教程](https://flowing-agent.readthedocs.io/zh_CN/beginner-tutorial/)
+- **系统学习机制与运维**：[详细教程](https://flowing-agent.readthedocs.io/zh_CN/tutorial/)
+- **开发时快速查阅概念与扩展**：[精简参考（flowing-ref）](https://flowing-agent.readthedocs.io/zh_CN/flowing-ref/)
+- **查模块与签名**：[API 参考](https://flowing-agent.readthedocs.io/zh_CN/api.html)
+- **让其他 LLM 使用本库**：[llms.zh.md](llms.zh.md)（核心约定、在线参考索引与 docstring 查询指令）
 
 ## 项目说明
 
-0.x 阶段仍可能有非兼容更新；每次此类更新都会附带详尽的更新日志并说明迁移方式，详见 [changelogs/](changelogs/) 目录。
-
-本项目在开发过程中高度依赖 AI 辅助生成，使用了来自不同提供商、不同能力强度的模型。受个人精力所限，作者未能逐行检查全部代码；若您发现实现与文档（docstring、教程）之间存在分歧，欢迎提出 issue 指正。
+- 0.x 阶段仍可能有非兼容更新；每次此类更新都会附带详尽的更新日志并说明迁移方式，见 [changelogs/](changelogs/)。
+- 本项目在开发过程中高度依赖 AI 辅助生成，使用了来自不同提供商、不同能力强度的模型。受个人精力所限，作者未能逐行检查全部代码；若你发现实现与文档（docstring、教程）之间存在分歧，欢迎提交 issue 指正。
 
 ## License
 

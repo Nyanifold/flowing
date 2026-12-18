@@ -1,0 +1,65 @@
+description: "Draft a support reply for one ticket using verified evidence."
+model_tag: default
+tools:
+  - search-knowledge:
+      args:
+        ticket_id: "{{ self.inject('ticket_id') }}"
+output:
+  reply: {type: string}
+  needs_human: {type: boolean}
+  reason: {type: string}
+---
+$system_prompt:
+You handle ticket {{ticket_id}}. Reply in {{ self.inject('locale') }}.
+Search the knowledge base when policy evidence is needed.
+Use only verified facts. If a search is blocked, use collected evidence
+or explain the gap and request human assistance.
+Return one JSON object with reply (string), needs_human (boolean),
+and reason (string). Do not claim a handoff or delivery has happened.
+---
+$script:
+from flowing.composables import use_retry, use_validate_turn_result
+from flowing.errors import Intercepted
+
+
+def set_live_preview(self, enabled: bool):
+    self.live_preview = enabled
+
+
+def can_search(self) -> bool:
+    return self.state.search_count < self.state.search_limit
+
+
+async def setup(self, ticket_id: str):
+    self.ticket_id = ticket_id
+    self.live_preview = True
+    self.provide("ticket_id", ticket_id)
+    activity = self.get_resource("activity")
+    self.state.register("search_limit", 3)
+    self.state.register("search_count", 0)
+    self.state.register("completed_searches", 0)
+    use_retry(self, max_retries=2, base_delay=0.1)
+    use_validate_turn_result(self, on_fail="steer", max_retries=2)
+
+    def limit_search(agent, call):
+        if not agent.can_search():
+            raise Intercepted("Search budget exhausted. Use collected evidence or request human help.")
+        agent.state.search_count += 1
+        return call
+
+    async def reflect_search(agent, result):
+        if result.status == "completed":
+            agent.state.completed_searches += 1
+            await activity.record_search(
+                agent.node_id, agent.state.completed_searches,
+            )
+        return result
+
+    async def publish_preview(agent, delta):
+        if agent.live_preview and delta.by == "_turn" and delta.kind == "text":
+            await activity.publish_preview(agent.node_id, delta.text)
+        return delta
+
+    self.hooks.before_tool_call["search-knowledge"](limit_search, by="support-budget")
+    self.hooks.after_tool_call["search-knowledge"](reflect_search, by="support-activity")
+    self.hooks.on_provider_delta(publish_preview, by="support-preview")

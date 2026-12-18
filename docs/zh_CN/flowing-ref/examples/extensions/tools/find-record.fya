@@ -1,0 +1,6 @@
+type: request
+description: Find a business record.
+url: https://example.com/records/{{ record_id }}
+method: GET
+args:
+  record_id: str

@@ -1,0 +1,5 @@
+type: cli
+description: Run project checks.
+command: python -m pytest {{ path }}
+args:
+  path: {type: string, default: tests/}

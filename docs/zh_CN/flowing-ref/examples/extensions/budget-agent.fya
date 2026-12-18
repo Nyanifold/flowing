@@ -1,0 +1,23 @@
+description: "Choose a policy or order search according to the task."
+model_tag: default
+tools:
+  - records::search-records as search-policy:
+      args:
+        scope: policies
+  - records::search-records as search-orders:
+      args:
+        scope: orders
+subagents:
+  - ./reviewer.fya
+---
+$system_prompt:
+Use the appropriate search operation for the task. Respect blocked results.
+---
+$script:
+from app_extensions import use_tool_budget
+
+
+async def setup(self):
+    self.remaining_policy_budget = use_tool_budget(
+        self, tool_name="search-policy", limit=2,
+    )

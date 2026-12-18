@@ -1,0 +1,16 @@
+description: "Review whether a support draft is grounded in supplied evidence."
+model_tag: default
+output:
+  approved: {type: boolean}
+  notes: {type: string}
+---
+$system_prompt:
+Review the supplied reply and evidence. Do not invent business policy.
+Return a JSON object with approved (boolean) and notes (string).
+---
+$script:
+from flowing.composables import use_validate_turn_result
+
+
+async def setup(self):
+    use_validate_turn_result(self, max_retries=2)

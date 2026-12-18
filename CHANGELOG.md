@@ -10,6 +10,76 @@ Change-by-change details for each version are in [`changelogs/`](changelogs/); t
 每个发布版本使用一个 `changelogs/vX.Y.Z.md` 文件；改动逐项成章并同步中英文，每项写明用法。只有存在不兼容性时才补充迁移方法。
 Each release has one `changelogs/vX.Y.Z.md` file. Give every change its own bilingual section and describe how to use it; include migration guidance only when a change is incompatible.
 
+## [0.1.4] - 2026-12-19
+
+### 中文
+
+大幅重构 `.fya` 解析与字段装配内核，支持多段 YAML 与匿名正文块；全面扩展 Provider 生态、原生协议与 OAuth 认证体系；增强 HTTP 服务安全基线、调试端点与 Web 前端 Inspector/DebugBar；重构双语 `flowing-ref`、`README` 并新增 `llms.*.md` 指南。
+
+#### 新增
+
+- 多段 YAML 配置：`.fya` 支持开头的 `---` 以及分布在文本、脚本前后的多个 YAML 映射段；按顺序汇总字段，重复顶层字段报错。
+- 声明式字段装配内核：`flowing.parser.FieldSpec` 与 `flowing.parser.assemble_fields` 支持按声明策略把字段直接合成到调用方的装配对象；Agent、Tool 与 Skill 的文件加载后端共用该机制。
+- `.fya` 匿名正文块：顶层 YAML 后的 `---` 可直接引出 Markdown 原文，Agent 映射为 `system_prompt`、Skill 映射为 `content`；支持代码围栏内原样保留分隔线与伪块头，并保持旧式具名块语法兼容。
+- Provider 生态与原生线协议扩展：内置适配器扩至 54 个（实现参考 `pi-ai` commit `356d346e4`），新增纯 `httpx` 原生 `GoogleGenAIProvider`（`google` / `google-vertex`）与 `BedrockConverseProvider`（`bedrock-converse`，纯 Python SigV4 与 EventStream 二进制解码），补齐 `openai` / `openai-responses` / `openai-codex` / `azure-openai*` / `github-copilot*` / `mistral` / `openrouter-anthropic` 及主流 Coding-Plan、云网关与厂商适配器。
+- 订阅 OAuth 认证体系与交互式配置：新增 `flowing.providers._oauth` 与异步 `Provider.resolve_auth()`，采用 `providers.yaml` 引用 + 独立 `0600` 凭证槽位（跨进程文件锁、双重检查刷新、防轮转丢失、禁止静默回退），内置 8 个 OAuth 流程；`flowing-config` 新增 OAuth 交互注册、`providers login [slot]` / `logout [slot]`（支持按槽位直接写入/清理 `0600` 凭证）与按厂商首选参数（`reasoning_effort` / `reasoning.effort`）排序的模型配置提示。
+- OpenRouter 与通用模型元数据增强：新增 `Usage.cost`（含 OpenRouter BYOK 计费）、`ProviderDelta.model`、`ThinkingBlock.redacted`、`ToolCallBlock.thought_signature`、OpenRouter `provider_routing` / 归因头 / `x-session-id` / `anthropic/*` 缓存断点 / `native_finish_reason` 静默空停检测。
+- HTTP 安全基线与调试/命令端点：新增 `flowing.interfaces._http_security`（Host 校验、Origin/Fetch-Metadata CSRF 围栏、可选 `FLOWING_SERVE_TOKEN` Bearer/Cookie 鉴权与默认安全响应头 / CSP）；新增 `GET /commands`（共享 `COMMAND_SPECS` 单一真源）、`GET/PATCH /agents/<id>/debug` 与 `POST /agents/<id>/debug/eval`（复用 `repl-debug` 双上下文求值）；`POST /agents/<id>/message` 新增可选 `request_id` 幂等与 `?wait=false` 异步受理（`202`）；`GET /agents/<id>/messages` 支持 `?limit=&before=` 分页。
+- Web 前端 Inspector 与 Debug 调试栏：新增右侧 Inspector 抽屉（Controls / Tasks / Context / Snapshot）、可停靠底/右侧的 `DebugBar`（State、Attrs、`_private` 开关、Watch & Eval 与实时刷新）、`TreeView` Turns 目录分支视图、Light/Dark/System 主题切换（首帧防闪烁）、`/` 命令自动补全与按 Agent 草稿持久化。
+
+#### 变更
+
+- `flowing-config models add` 不再对所有模型无差别置顶提示 `thinking_budget`，改为优先提示各厂商首选参数、`extra_body` 置尾，仅对消费预算参数的协议在后置位提供旧版 `thinking_budget`；Azure / Vertex / Cloudflare 的 `base_url` 改为可选。
+- 重构 `webui/` 为模块化组件并重建单文件产物；SSE `/stream` 增加首帧 `ready`、`status`、`tool_delta` 与附带 `aborted`/`head`/`usage` 的 `turn_end`；错误响应附加 `X-Error-Code` 头；`GET /agents/<id>/tree` 补齐 `parent_id` / `active` / `turn_end` / `tool_status` / `tool_calls` / `timestamp`。
+
+#### 修复
+
+- 文本代码围栏须顶头，信息串不含反引号且允许 `c++` 等符号；闭围栏只去右侧空白，避免行内代码吞掉后继脚本或缩进伪围栏提前关闭文本块。
+- `$script` 按 Python token 识别边界并用 AST 校验，字符串、括号和续行内的分隔线保留在脚本中；语法错误以 `FormatError` 报告源文件行号。
+- 修复 OpenRouter `reasoning_details` 与 `reasoning_content` 共存覆盖、`reasoning.text`/多条 `reasoning.encrypted` 丢弃、重启首轮丢回放、`cache_write_tokens` 漏扣以及流式中途 `error.code` 错归为 400 的问题。
+- 修复 Anthropic 流式 `signature_delta` 丢失与 `message_delta.usage` 空字段覆盖崩溃；修复 OpenAI Responses 流式交错 `output_index` 与 `response.done` 遗漏；修复 `Retry-After` HTTP-date 解析崩溃与 HTTP `402` 未归类为 `QuotaExhaustedError` 的问题。
+- 修复 Web 前端多项缺陷：`message` 事件不再误清 `busy`；SSE 断线改为指数退避自动重连并重拉同步；流式更新改为 `requestAnimationFrame` 合并；滚动改为 follow/anchored 双态并新增回底按钮；补全 CJK 输入法 IME 守卫、发送失败回滚草稿、双重 `focus()` 去重、移除 `"runtime-0"` 硬编码，并将高亮改为纯 React 线性着色与分块 memo 渲染。
+
+#### 文档
+
+- 重构中英双语 `flowing-ref` 参考资料为六篇完整体系（含配套示例与测试夹具）；润色精简双语 `README.md` / `README.zh.md` 并补齐 `luna` 配置折叠说明与 CLI 子命令列表；新增面向其他 LLM 的 `llms.zh.md` 与 `llms.en.md` 使用约定与 docstring 查阅指南。
+
+详细变更和用法见 [v0.1.4 详情](changelogs/v0.1.4.md)。
+
+### English
+
+Overhaul `.fya` parsing and field assembly with multi-section YAML and anonymous body blocks; expand the provider ecosystem, native wire protocols, and OAuth authentication; harden the HTTP server security baseline, debug endpoints, and Web UI Inspector/DebugBar; restructure the bilingual `flowing-ref` reference, polish both READMEs, and add `llms.zh.md` / `llms.en.md`.
+
+#### Added
+
+- Multiple YAML configuration sections: `.fya` accepts an initial `---` and YAML mapping sections before or after text and scripts. Fields are combined in source order, and duplicate top-level fields are rejected.
+- Declarative field assembly: `flowing.parser.FieldSpec` and `flowing.parser.assemble_fields` apply declared policies directly to a caller-owned assembly target, shared by the Agent, Tool, and Skill loaders.
+- Anonymous `.fya` body blocks: write Markdown directly after `---` following the top-level YAML, mapped to Agent `system_prompt` and Skill `content`; fenced separators and pseudo-headers remain content, with legacy named-block syntax preserved.
+- Provider ecosystem & native wire protocols: expanded built-in adapters to 54 (implementation reference: `pi-ai` commit `356d346e4`), adding pure-`httpx` `GoogleGenAIProvider` (`google` / `google-vertex`) and `BedrockConverseProvider` (`bedrock-converse`, pure-Python AWS SigV4 & EventStream decoder), plus `openai`, `openai-responses`, `openai-codex`, `azure-openai*`, `github-copilot*`, `mistral`, `openrouter-anthropic`, coding plans, cloud gateways, and major API vendors.
+- Subscription OAuth & interactive CLI: added `flowing.providers._oauth` and async `Provider.resolve_auth()` with `providers.yaml` slot references and isolated `0600` credential files (cross-process locking, double-checked refresh, cancellation-shielded token rotation, no silent fallback) for 8 OAuth flows; upgraded `flowing-config` with OAuth registration, `providers login [slot]`/`logout [slot]` (direct slot targeting and `0600` credential storage), and provider-preferred parameter prompting.
+- OpenRouter & message metadata: added `Usage.cost` (including BYOK accounting), `ProviderDelta.model`, `ThinkingBlock.redacted`, `ToolCallBlock.thought_signature`, OpenRouter `provider_routing`, attribution/`x-session-id` headers, Anthropic `cache_control` injection, and `native_finish_reason` silent empty-stop detection.
+- HTTP security baseline and debug/command endpoints: added `flowing.interfaces._http_security` (`Host` validation, Origin/Fetch-Metadata CSRF fence, optional `FLOWING_SERVE_TOKEN` Bearer/cookie auth, security headers and CSP); added `GET /commands` (from shared `COMMAND_SPECS`), `GET/PATCH /agents/<id>/debug`, and `POST /agents/<id>/debug/eval` (reusing `repl-debug` agent/runtime evaluation); added optional `request_id` idempotency and `?wait=false` (`202`) on `POST /agents/<id>/message`, plus `?limit=&before=` pagination on `GET /agents/<id>/messages`.
+- Web Inspector and Debug bar: added right-hand Inspector drawer (Controls / Tasks / Context / Snapshot), dockable bottom/right `DebugBar` (State, Attrs, `_private` toggle, Watch & Eval with live refresh), Turns TOC mode in `TreeView`, zero-flash Light/Dark/System theming, `/` command autocomplete, and per-agent draft persistence.
+
+#### Changed
+
+- `flowing-config models add` now prompts each provider's preferred reasoning parameters (`reasoning_effort` / `reasoning.effort`) first, places `extra_body` last, and only prompts legacy `thinking_budget` afterward for protocols that consume it; `base_url` is now optional for Azure, Vertex, and Cloudflare.
+- Refactored `webui/` into modular components and rebuilt the single-file bundle; SSE `/stream` now emits `ready`, `status`, `tool_delta`, and enriched `turn_end` (`aborted`/`head`/`usage`); error responses include `X-Error-Code`; `GET /agents/<id>/tree` adds `parent_id`, `active`, `turn_end`, `tool_status`, `tool_calls`, and `timestamp`.
+
+#### Fixed
+
+- Text fences must start at column zero; info strings exclude backticks and accept symbols such as `c++`. Closing fences discard only trailing whitespace, preventing inline code from swallowing scripts and indented markers from closing fences prematurely.
+- `$script` uses Python token boundaries and AST validation. Separators inside strings, brackets, and continuations remain script content; invalid syntax raises `FormatError` with the source file line number.
+- Fixed OpenRouter `reasoning_details`/`reasoning_content` coexistence, `reasoning.text` and multi-encrypted replay across restarts, `cache_write_tokens` deduction, and mid-stream `error.code` classification.
+- Fixed Anthropic streaming `signature_delta` loss and `message_delta.usage` null clobbering; fixed OpenAI Responses interleaved `output_index` streaming and `response.done` handling; fixed `Retry-After` HTTP-date parsing and HTTP `402` classification as `QuotaExhaustedError`.
+- Fixed Web UI issues: `message` events no longer prematurely clear `busy`; added exponential-backoff SSE auto-reconnect with resync; batched live deltas with `requestAnimationFrame`; switched scrolling to follow/anchored modes with a jump-to-bottom button; added CJK IME composition guards, draft restoration on send failure, deduplicated initial `focus()`, removed the hardcoded `"runtime-0"` root check, and replaced `dangerouslySetInnerHTML` highlighting with pure-React linear tokenization and block-memoized Markdown.
+
+#### Documentation
+
+- Restructured the bilingual `flowing-ref` reference into six chapters with companion examples and test fixtures; streamlined `README.md` / `README.zh.md` with collapsible `luna` setup and CLI subcommand listings; added `llms.zh.md` and `llms.en.md` covering conventions, reference links, and docstring inspection commands.
+
+See [v0.1.4 details](changelogs/v0.1.4.md) for the detailed changes and usage.
+
 ## [0.1.3] - 2026-10-29
 
 ### 中文

@@ -228,7 +228,7 @@ Documentation
 
 - :doc:`Beginner tutorial <beginner-tutorial/index>`: for readers new to agent systems development;
 - :doc:`Detailed tutorial <tutorial/index>`: from quick start to core mechanics and operations;
-- :doc:`Concise reference <flowing-ref/index>`: the whole framework in four parts, for quick lookup;
+- :doc:`Concise reference <flowing-ref/index>`: six chapters on core concepts, definition authoring, runtime management, extension design, and application development;
 - :doc:`API reference <api>`: the public API organized by module.
 
 Project notes

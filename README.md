@@ -5,36 +5,35 @@
 <p align="center">
   <a href="https://flowing-agent.readthedocs.io/en/index.html"><img src="https://img.shields.io/readthedocs/flowing-agent/latest" alt="Documentation"></a>
   <a href="https://pypi.org/project/flowing-agent/"><img src="https://img.shields.io/pypi/v/flowing-agent?cacheSeconds=300" alt="PyPI version"></a>
-  <img src="https://img.shields.io/badge/python-%E2%89%A53.13-blue" alt="Python ≥ 3.13">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
 <p align="center">
   <strong>English</strong> | <a href="README.zh.md"><strong>中文</strong></a>
 </p>
 
-**Flowing** is a lightweight, extensible agent runtime framework for complex interactions (Python ≥ 3.13). It consolidates the entire definition of a single agent into one declarative `.fya` file, leaves the hosting and organization of multiple agents to an embeddable runtime, and opens behavior up to extension through plugins, composables, and hooks. Messages and state are persisted automatically, and history is organized as a message tree that can be edited at fine granularity. Adoption unfolds on demand: start with a single `.fya` file and the REPL, then gradually introduce tools, subagents, plugins, composables, and persistent state, up to embedding the runtime into a host application. The framework core handles only message flow, error classification, and hook dispatch; policies such as retries, compaction, and approvals are mounted on demand as composables or plugins.
+<p align="center">
+  <a href="#installation">Install</a> ·
+  <a href="#example">Example</a> ·
+  <a href="#capabilities--extensions">Extensions</a> ·
+  <a href="#documentation--llm-guide">Docs</a> ·
+  <a href="llms.en.md">LLM Guide</a>
+</p>
+
+**Flowing** is a lightweight, extensible Python agent runtime for complex interactions. The core handles only message flow, error classification, hook dispatch, and persistence. Policies like retries, compaction, and approvals are mounted on demand as composables or plugins.
+
+Each agent lives in a single `.fya` file, while an embeddable `Runtime` hosts and organizes multiple agents. Orchestration is written directly in plain Python.
 
 ![Flowing architecture and runtime mechanics](assets/flowing-architecture.en.svg)
 
-## Who it's for
-
-- **You review and change agent definitions and logic frequently**: declarations, setup, hooks, and in-class logic all live in the same `.fya` file, and the bindings and visibility of tools and subagents are spelled out line by line — a single read shows what the agent can use and what the model can see, with no round-trips between assembly sites;
-- **You want business logic inside the agent itself**: an agent can freely define attributes and state, and hooks run your code at each point — beyond accepting, intercepting, or rewriting the passed-in object, they can read and write attributes, update state, record audits, query caches, or ask external systems;
-- **You want to decide policies like retries, compaction, and approvals yourself**: the core does only message flow, error classification, and hook dispatch; these policies ship as readable composables or plugins — copy them, modify them, or simply leave them off;
-- **You want to build an agent system along a progressive path**: the starting point is a single `.fya` file plus one model configuration, and it runs; each step toward complexity — tools and subagents, hook logic, persistent state, multi-agent orchestration, host embedding — accumulates on the same `.fya` file and plain Python code, introducing no new mechanism layer and requiring no change of working style;
-- **You need to embed agents into an existing process and write the orchestration yourself**: the runtime is an ordinary object holding the object graph; organization, shared dependencies, and downstream orchestration are all done in plain Python code;
-- **You need conversations and state to carry across runs, and to edit history after the fact**: messages and state are persisted automatically, and recovery is replay; history is a message tree on which you can branch off, rewrite, or prune at any message.
-
-These needs don't point to any single application shape: in Flowing, orchestration logic is plain Python code, with sequencing, branching, and concurrency expressed by the language itself. As a foundational runtime framework, it can be used to build coding, education, e-commerce, or companion agents as well as multi-agent systems, and to run multi-agent interaction experiments.
-
 ## Highlights
 
-- **Semantically self-contained agent declarations**: an agent's description, model intent, system prompt, tools and subagents, provided and injected objects, fields required by downstream plugins (such as skill lists and peer catalogs), hooks, and composable calls are all defined in a single `.fya` file, with assembly code concentrated in its `setup()`. A tool, subagent, or skill is defined once and can then be bound by many agents as different model views — and being registered does not mean the model can see it. Reviewing a single agent therefore means reading a single file, with no round-trips between assembly sites.
-- **A hosting, embeddable runtime**: the runtime is an ordinary Python object that can be embedded into any host program. It hosts and organizes multiple agents — mounting, lookup by ID, recovery, destruction, and archiving — and the host or any agent can fetch subagents from it for downstream orchestration. Shared dependencies such as database connections and indexes are provided on the runtime and can be injected into agents at any depth.
-- **Plugins, composables, and hooks**: a plugin packages a set of extensions into a distributable unit that other projects can install and enable; tools, subagent types, skills, and model adapters can likewise be packaged for reuse by other projects. A composable is a finer-grained unit of reuse: an ordinary function that injects a piece of policy into a given agent, reusable with different parameters and stackable within the same agent. Hooks attach to points across the message loop, spanning lifecycle, turns, messages, model calls, tool execution, and subagents; every agent can freely define its own attributes, with its own state and run logic. A hook function executes your code at those points: beyond accepting, intercepting, or rewriting the passed-in object, it can read and write those attributes, update state, record audits, query caches, ask external systems, and more.
-- **Automatic persistence of messages and state**: messages and state are written to disk automatically, and a crash is rebuilt by replay. The default backend is json/jsonl files, and the persistence backend is replaceable. Fields that must survive across runs — todo lists, goals, cron schedules, dangerous-operation counters — are declared as agent state, and the framework manages the rest.
-- **A tree-structured message history**: conversation history is organized as a message tree. Moving the cursor opens a parallel branch while old branches stay intact; history supports five operations — insert, branch, remove, update, and reparent — and every change is persisted automatically as well. The structure of the message record can thus be organized and edited freely.
-- **Built-in verification entries**: a one-shot CLI, a REPL, an HTTP service, and a web frontend are built in. Even before your own frontend exists, the agents or agent systems you build can be demonstrated, tested, and verified directly through the built-in entries.
+- **One `.fya` file per agent**: description, model tag, system prompt, tool and subagent bindings, injected dependencies, `setup()`, hooks, and composable calls all live together. You don't have to jump across wiring files to review or change an agent—and registering a tool or subagent never exposes it to the model unless explicitly bound.
+- **An embeddable runtime**: `Runtime` is an ordinary Python object that fits inside any host process. It mounts, retrieves by ID, recovers, destroys, and archives agents. Shared resources such as database connections or indexes are provided on the runtime and injected into agents at any depth.
+- **State and hooks inside the agent**: agents define their own attributes, persistent state, and methods. Hooks attach to points across the message loop (lifecycle, turns, messages, model calls, tool execution, subagents). Beyond accepting, intercepting, or rewriting objects, they can read and write attributes, update state, log audits, query caches, or call external services.
+- **Opt-in policies**: plugins package reusable capabilities across projects; composables are plain functions that attach policy to a single agent and stack freely. Built-in extensions are readable reference implementations—copy them, modify them, or leave them off.
+- **Automatic persistence and tree history**: messages and state persist automatically (json/jsonl by default, replaceable backend) and rebuild by replay after a restart. History is a message tree: moving the cursor opens a parallel branch, and you can insert, branch, remove, update, or reparent individual messages.
+- **Built-in CLI, HTTP API, and web UI**: run, demo, and test the same project with built-in entry points before building your own frontend.
 
 ## Installation
 
@@ -44,16 +43,16 @@ pip install flowing-agent
 
 ## Example
 
-This example embeds two specialized decision Agents in a Python application. Each player returns a structured production choice; the host queries both concurrently and computes the result. The game rules are deliberately small: the focus is on reusable declarations, live Agent objects, instance-local hooks and composables, and an embeddable Runtime orchestrated with ordinary Python.
+This example embeds two player agents in a plain Python program. Each player returns a structured production choice; the host queries both concurrently and calculates payoffs. The game rules stay minimal so the core Flowing patterns stand out.
 
 Create a project directory with `player.fya`, `main.py`, and `model-tags.yaml`.
 
-`player.fya` defines one reusable player declaration:
+**`player.fya`**: one reusable agent definition keeping the prompt, output contract, setup logic, instance attributes, hooks, and composables together.
 
 ```python
 description: "A player in a two-player Production Competition Game."
-model_tag: default
-output:
+model_tag: default        # logical tag only; no provider or credentials here
+output:                   # structured output contract reused by validation
   quantity:
     type: integer
     enum: [3, 4]
@@ -78,9 +77,11 @@ from flowing.message import MessageKind
 
 
 async def setup(self, player: str):
+    # opt-in policies: backoff retries and steer-based JSON repair
     use_retry(self)
     use_validate_turn_result(self, on_fail="steer", max_retries=2)
 
+    # isolated attributes owned by each mounted instance
     self.player = player
     self.requests = 0
 
@@ -93,12 +94,11 @@ async def setup(self, player: str):
             )
         return msg
 
+    # instance-local hook: runs only when this agent receives a message
     self.hooks.on_enqueue(log_request)
 ```
 
-The declaration keeps the prompt, output contract, setup logic, instance members, hooks, and composable policies together. `use_retry()` handles retryable Provider failures; `use_validate_turn_result()` can steer an invalid structured response toward repair. The hook runs against each mounted instance and updates its own `requests` member.
-
-`main.py` mounts the declaration twice and embeds the Runtime in a normal Python host:
+**`main.py`**: mount the same definition twice, query both concurrently, and update live instance attributes in plain Python.
 
 ```python
 import asyncio
@@ -116,6 +116,7 @@ def payoff(q_a: int, q_b: int) -> tuple[int, int]:
 async def main() -> Runtime:
     runtime = Runtime()
     runtime.set_model_tags("@/model-tags.yaml")
+    # mount the same .fya as two independent instances with different args
     await runtime.mount("@/player.fya", agent_id="player-a", player="A")
     await runtime.mount("@/player.fya", agent_id="player-b", player="B")
     return runtime
@@ -123,10 +124,12 @@ async def main() -> Runtime:
 
 if __name__ == "__main__":
     async def _run():
+        # launch() runs main() and hands the Runtime back to the host
         runtime = await launch(str(Path(__file__).resolve().parent))
         try:
             a = await runtime.get_agent("player-a", strict=True)
             b = await runtime.get_agent("player-b", strict=True)
+            # concurrent orchestration in plain Python
             result_a, result_b = await asyncio.gather(
                 a.query("Choose your production quantity: 3 or 4."),
                 b.query("Choose your production quantity: 3 or 4."),
@@ -135,6 +138,7 @@ if __name__ == "__main__":
             q_b = json.loads(result_b.final_text)["quantity"]
             profit_a, profit_b = payoff(q_a, q_b)
 
+            # host reads and updates live agent attributes directly
             a.last_profit = profit_a
             b.last_profit = profit_b
             print(f"Player A: quantity={q_a}, profit={a.last_profit}")
@@ -146,16 +150,31 @@ if __name__ == "__main__":
     asyncio.run(_run())
 ```
 
-`main()` is the project assembly entry point: it creates, configures, and **returns a Runtime**. `launch()` imports and awaits `main()`, then returns that Runtime to the external caller. From that point on, the host can use it directly like any other Python object: retrieve live Agents with `get_agent()`, query or update them, and orchestrate them with `asyncio` and application logic. The two mounts have independent attributes, hooks, and histories. This embedding pattern can host domain-specific product Agents or controlled multi-agent research experiments without introducing a workflow DSL.
+<details>
+<summary>First-time setup: configure the <code>luna</code> model and credential</summary>
 
-`model-tags.yaml` maps the lookup tag `default` to the `luna` Model entry:
+`default` resolves through `model-tags.yaml` → shared `models.yaml` → shared `providers.yaml` (shared config defaults to `~/.flowing`):
+
+```console
+export OPENROUTER_API_KEY='<your key>'
+
+# Add a provider entry (use env.OPENROUTER_API_KEY so only a reference is stored)
+flowing-config providers add
+
+# Add a model entry named luna (select openrouter and a model ID such as openai/gpt-6-luna)
+flowing-config models add
+```
+
+See the full walkthrough in [Hello Flowing](examples/hello-flowing/README.md#configure-the-luna-model) or [Guessing Game](examples/guessing-game/README.md#configure-the-luna-model).
+
+</details>
+
+**`model-tags.yaml`**: once `luna` is configured, map the project's logical `default` tag to it—no provider names or credentials needed inside the project.
 
 ```yaml
 tags:
   default: luna
 ```
-
-The tag carries no Provider information: `default` resolves to `luna`, which separately selects the Provider and API model ID. For step-by-step Provider and Model configuration, see [Hello Flowing](examples/hello-flowing/README.md#configure-the-luna-model) or [Guessing Game](examples/guessing-game/README.md#configure-the-luna-model).
 
 Run from the project directory:
 
@@ -169,53 +188,73 @@ Player B: quantity=4, profit=16
 Joint profit: 32
 ```
 
-The model determines the choices, so quantities and profits can vary. See the [complete example](examples/product-competition-game/) for a step-by-step walkthrough.
+What this example demonstrates:
 
-The [examples directory](examples/) contains three projects in a progressive order: [Hello Flowing](examples/hello-flowing/) introduces project assembly, parameter injection, `setup()`, and persistence; [Guessing Game](examples/guessing-game/) demonstrates plugins, peer messaging, and independent Agent histories; and [Production Competition Game](examples/product-competition-game/) shows how reusable declarations and live Agent objects support ordinary Python orchestration in specialized products and research projects.
+- **Self-contained definition**: `player.fya` holds the output schema, prompt, policies (`use_retry`, `use_validate_turn_result`), and hook (`on_enqueue`) in one file.
+- **Isolated live instances**: mounting the same definition twice yields independent `player`, `requests`, hooks, and message histories.
+- **Plain Python orchestration**: `main()` returns a `Runtime`; the host calls `get_agent()`, runs `asyncio.gather()`, and updates instance attributes directly.
 
-## Going further
+You can also run and inspect the same project directly from the CLI without writing host code:
 
-- **Capability access**: declare built-in tools, MCP servers, or shell commands and HTTP endpoints as tools via `tools:`; implement custom logic with `ScriptTool`.
-- **Multi-agent**: declare subagent types under `subagents:` and the orchestrator routes work using the auto-generated catalog; you can also create subagents programmatically and run them in parallel. `PeersPlugin` enables directed message-queue interactions between agents in one Runtime through a `peers:` catalog.
-- **Intervention**: attach handlers at hook points — intercept a tool call pending approval, audit at turn completion, switch models and retry on provider errors. The built-in `use_retry` / `use_compact` are implemented in exactly this way and can serve as references.
-- **Run modes**: eight subcommands — REPL, one-shot CLI, plain HTTP API, a built-in web frontend, CI smoke tests, and more — run the same project unchanged in any form.
-- **Embedding**: the host application holds the Runtime returned by `launch()`; input goes through `query` / `message` / `steer`, output through hook subscriptions (streaming output, completion notices, call interception).
+```console
+flowing repl .   # also available: run / cli / repl-debug / serve / web / test / compile
+```
 
-### Built-in plugins and composables
+> Actual model choices vary between runs. See the [complete walkthrough](examples/product-competition-game/) for step-by-step details.
 
-Plugins and composables are reusable extensions shipped with the package; none are enabled by default. A plugin uses `runtime.install()` to register Runtime-level capabilities such as tools and injectable services. Complete its per-Agent setup in `setup()` with the plugin's `use_xxx(self)` when one is provided, and bind each required tool explicitly. A standalone composable is an ordinary `use_xxx(agent, ...)` function that attaches behavior to one Agent without Runtime installation. Composables can stack, and their implementations can be copied and adapted as application policies.
+### More examples
+
+The [examples/](examples/) directory progresses from basics to multi-agent orchestration:
+
+1. [Hello Flowing](examples/hello-flowing/): project assembly, parameter injection, `setup()`, and persistence;
+2. [Guessing Game](examples/guessing-game/): plugins, peer messaging, and isolated agent histories;
+3. [Production Competition Game](examples/product-competition-game/): reusable definitions and plain Python orchestration.
+
+## Capabilities & Extensions
+
+- **Tools and bindings**: declare built-in tools, MCP servers, shell commands, or HTTP endpoints under `tools:`, or implement custom tools with `ScriptTool`.
+- **Multi-agent collaboration**: declare subagent types under `subagents:` for catalog-based delegation, create and run subagents directly in Python, or enable `PeersPlugin` for directed messaging within one Runtime.
+- **Host embedding and interception**: hold the `Runtime` returned by `launch()`, send input via `query` / `message` / `steer`, and subscribe to hooks for streaming, completion notices, or approvals.
+- **CLI run modes**: `flowing <subcommand> [<path>]` ships eight subcommands—`run`, `repl`, `cli`, `repl-debug`, `serve`, `web`, `test`, and `compile`—to run the same project unchanged.
+
+<details>
+<summary>Show built-in plugins and composables</summary>
+
+None of the built-in extensions are enabled by default. Plugins register Runtime-level capabilities via `runtime.install()`. When a plugin provides `use_xxx(self)`, call it inside the target agent's `setup()` and bind required tools explicitly. Standalone composables are plain `use_xxx(agent, ...)` functions that stack on one agent and can be copied and adapted as application code.
 
 | Plugin | Purpose |
 | --- | --- |
-| `skills` | Load a prompt section by name: declare the catalog under `skills:`; the model loads detailed guidance with the `skill-load` tool. |
-| `comm` | An in-process communication bus with two channels: point-to-point signals (`send` / `request` / `reply`) and publish-subscribe events (`publish` / `subscribe`), for agents, UI components, and application code. |
-| `peers` | Directed interaction between agents in one Runtime: registers `query-peer` / `message-peer` / `steer-peer` and limits reachable targets by the `peers:` catalog. |
-| `cron` | Per-agent scheduled tasks: `schedule` / `unschedule` / `jobs` live with each agent, the model schedules through `schedule-cron` / `manage-cron`, and delivery arrives on the `on_cron_trigger` hook. |
-| `workflow` | Rule-based orchestration: subclass `Workflow` to write branching, loops, and parallel or sequential steps in Python, then bind `run-workflow` to start a workflow by path. |
-| `clipboard` | Cut, copy, and paste file ranges (`clipboard-cut` / `clipboard-copy` / `clipboard-paste`), for moving code sections across files. |
+| `skills` | Load prompt sections by name: declare a catalog under `skills:`, and the model fetches details via `skill-load`. |
+| `comm` | In-process communication bus with point-to-point signals (`send` / `request` / `reply`) and pub/sub events (`publish` / `subscribe`). |
+| `peers` | Directed messaging between agents in one Runtime via `query-peer` / `message-peer` / `steer-peer`, scoped by `peers:`. |
+| `cron` | Per-agent scheduled tasks managed via `schedule-cron` / `manage-cron`, delivered on the `on_cron_trigger` hook. |
+| `workflow` | Rule-based orchestration: subclass `Workflow` in Python for branching, loops, and parallel steps; invoke via `run-workflow`. |
+| `clipboard` | Cut, copy, and paste file ranges (`clipboard-cut` / `clipboard-copy` / `clipboard-paste`). |
 
 | Composable | Purpose |
 | --- | --- |
-| `use_retry` | On a retryable LLM call failure, wait by the backoff model and resend, up to the retry limit. |
-| `use_compact` | After a request: once context usage crosses a threshold, have the model compress the conversation into a handover summary and start a new chain from it. |
-| `use_auto_compact` | Before a request: keep the head and tail messages, compress the middle into one message, and send the request with the compacted context. |
-| `use_system_reminder` | Before each logical turn, inject a system reminder (current time, directory, task state) that is persisted with the batch. |
-| `use_prompt_until` | At turn end, run an assertion; if it fails, steer the agent into a further turn. |
-| `use_validate_turn_result` | Validate the final reply as JSON against an explicit schema or the Agent's `output`; steer same-turn repairs (unlimited by default), warn, or raise. A finite exhausted repair budget ends the turn with an error. |
-| `use_validate_enqueued_message` | Filter inbound messages by kind, source, or predicate and validate their text or structured data against an explicit schema or the Agent's `input`; on failure, reject the enqueue, warn, or raise. |
+| `use_retry` | Retry retryable LLM failures with backoff up to a configured limit. |
+| `use_compact` | After a request: summarize the conversation when context usage crosses a threshold and start a new chain. |
+| `use_auto_compact` | Before a request: keep head and tail messages, compress the middle into one message, and resend. |
+| `use_system_reminder` | Inject a persisted system reminder (time, directory, task state) before each logical turn. |
+| `use_prompt_until` | Check an assertion at turn end; steer into another turn if it fails. |
+| `use_validate_turn_result` | Validate the final reply as JSON against an explicit schema or `output`; steer repairs, warn, or raise. |
+| `use_validate_enqueued_message` | Filter inbound messages by kind, source, or predicate and validate against a schema; reject, warn, or raise on failure. |
 
-## Documentation
+</details>
 
-- [Beginner tutorial](https://flowing-agent.readthedocs.io/en/beginner-tutorial/): for readers new to agent systems development;
-- [Detailed tutorial](https://flowing-agent.readthedocs.io/en/tutorial/): from quick start to core mechanics and operations;
-- [Concise reference](https://flowing-agent.readthedocs.io/en/flowing-ref/): the whole framework in four parts, for quick lookup;
-- [API reference](https://flowing-agent.readthedocs.io/en/api.html): the public API organized by module.
+## Documentation & LLM Guide
+
+- **New to building agents**: [Beginner tutorial](https://flowing-agent.readthedocs.io/en/beginner-tutorial/)
+- **Deep dive into mechanics and ops**: [Detailed tutorial](https://flowing-agent.readthedocs.io/en/tutorial/)
+- **Concise day-to-day reference**: [flowing-ref](https://flowing-agent.readthedocs.io/en/flowing-ref/)
+- **Modules and signatures**: [API reference](https://flowing-agent.readthedocs.io/en/api.html)
+- **Using Flowing from another LLM**: [llms.en.md](llms.en.md) (conventions, online reference index, and docstring inspection commands)
 
 ## Project notes
 
-Breaking changes may occur during the 0.x series. Each such release includes a detailed changelog with migration guidance; see the [changelogs/](changelogs/) directory.
-
-This project was developed with heavy reliance on AI assistance, using models from different providers at different capability levels. Limited by the author's available time, not every line of code has been individually reviewed; if you find any divergence between the implementation and the documentation (docstrings, tutorials), an issue is greatly appreciated.
+- Breaking changes may occur during the 0.x series. Each breaking release includes a detailed changelog with migration notes in [changelogs/](changelogs/).
+- This project was developed with heavy reliance on AI assistance, using models from different providers at different capability levels. Limited by the author's available time, not every line of code has been individually reviewed; if you find any divergence between the implementation and the documentation (docstrings, tutorials), an issue is greatly appreciated.
 
 ## License
 

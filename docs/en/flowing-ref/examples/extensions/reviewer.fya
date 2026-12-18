@@ -1,0 +1,9 @@
+description: "Review the supplied document."
+model_tag: default
+---
+$system_prompt:
+Review the supplied document. Reply in {{locale}}.
+---
+$script:
+async def setup(self, locale: str = "en"):
+    self.locale = locale
