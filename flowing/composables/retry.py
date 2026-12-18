@@ -337,10 +337,15 @@ def use_retry(
             attempt = state["attempt"]
             if attempt > max_retries:
                 return ctx  # 达到上限，放弃重试（放弃路径不发 on_retry 信号）
-            # 延迟计算：三类基础设施错误恒为 base_delay；限流错误按退避模型
-            delay = base_delay
-            if isinstance(ctx.error, RateLimitedError) and backoff == "exponential":
-                delay = min(base_delay * 2 ** (attempt - 1), MAX_RETRY_DELAY)
+            # 延迟计算：若服务端给出了合法 retry_after 则优先遵守（受 MAX_RETRY_DELAY 上限约束）；
+            # 否则三类基础设施错误恒为 base_delay，限流错误按退避模型计算
+            retry_after = getattr(ctx.error, "retry_after", None)
+            if isinstance(retry_after, (int, float)) and retry_after >= 0:
+                delay = min(float(retry_after), MAX_RETRY_DELAY)
+            else:
+                delay = base_delay
+                if isinstance(ctx.error, RateLimitedError) and backoff == "exponential":
+                    delay = min(base_delay * 2 ** (attempt - 1), MAX_RETRY_DELAY)
             ctx.can_continue = True
             task = asyncio.ensure_future(agent.hooks.on_retry.dispatch(
                 agent, {"attempt": attempt, "max_retries": max_retries,

@@ -333,3 +333,25 @@ async def test_t112_repeated_calls_stack_independently(tmp_path):
             await agent2.destroy()
     finally:
         await agent.destroy()
+
+
+async def test_t113_honors_retry_after_capped_at_max(tmp_path):
+    """T113：异常携带 retry_after 时优先遵守，并受 MAX_RETRY_DELAY 上限约束。"""
+    from flowing.composables.retry import MAX_RETRY_DELAY
+
+    runtime, provider = make_composables_harness(tmp_path)
+    agent = await runtime.create_agent("test-agent")
+    try:
+        script_provider(
+            provider,
+            RateLimitedError("429", retry_after=7.5),
+            RateLimitedError("429", retry_after=999.0),
+            text_response("ok"),
+        )
+        with sleep_spy() as spy:
+            result = await agent.query("hi")
+        assert result.status == "completed"
+        assert spy.recorded == [7.5, MAX_RETRY_DELAY]
+        assert len(provider.received) == 3
+    finally:
+        await agent.destroy()

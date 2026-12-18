@@ -47,11 +47,14 @@ from flowing.errors import (
     NetworkError,
     ProviderError,
     ProviderTimeoutError,
+    QuotaExhaustedError,
     RateLimitedError,
     RequestTooLargeError,
     ServerError,
 )
 from flowing.message import (
+    FileBlock,
+    ImageBlock,
     MediaBlock,
     Message,
     MessageKind,
@@ -61,7 +64,17 @@ from flowing.message import (
     ToolCallBlock,
 )
 from flowing.model import ModelConfig
+from flowing.providers._http import (
+    extract_error_message,
+    is_content_policy_error,
+    is_context_length_error,
+    is_quota_exhausted_error,
+    merge_config_headers,
+    parse_retry_after,
+    resolve_timeout,
+)
 from flowing.providers.provider import (
+    ModelConfigField,
     Provider,
     ProviderConfigField,
     ProviderDelta,
@@ -137,8 +150,32 @@ class AnthropicMessagesProvider(Provider):
     """
 
     api_format: ClassVar[str] = "anthropic_messages"
+    allow_unsigned_thinking: ClassVar[bool] = False
+    """是否允许回放无签名 ``ThinkingBlock``（Anthropic 官方要求签名故为 ``False``，DeepSeek 兼容端点为 ``True``）。"""
     known_model_fields: ClassVar[frozenset[str]] = frozenset({"thinking_budget"})
     default_base_url: ClassVar[str | None] = None
+    model_fields: ClassVar[tuple[ModelConfigField, ...]] = (
+        ModelConfigField(
+            name="reasoning_effort",
+            prompt="Recommended: reasoning effort for adaptive thinking (low/medium/high/xhigh/max)",
+            parser=str,
+        ),
+        ModelConfigField(
+            name="cache_retention",
+            prompt="Prompt cache retention (short/long/none)",
+            parser=str,
+        ),
+        ModelConfigField(
+            name="thinking_type",
+            prompt="Thinking mode override (adaptive/enabled/disabled; defaults to adaptive with reasoning_effort)",
+            parser=str,
+        ),
+        ModelConfigField(
+            name="extra_body",
+            prompt="Additional request fields (YAML mapping)",
+            parser=lambda v: v if isinstance(v, dict) else (_ for _ in ()).throw(ValueError("extra_body must be a mapping")),
+        ),
+    )
     """子类覆写：厂商官方端点；条目配 ``base_url`` 时以条目为准。"""
     config_fields: ClassVar[tuple[ProviderConfigField, ...]] = (
         ProviderConfigField(
@@ -164,50 +201,93 @@ class AnthropicMessagesProvider(Provider):
         """
         import httpx
 
-        base_url = self.config.get("base_url") or self.default_base_url
-        if not base_url:
-            raise FlowingError(
-                f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
-        headers = {
+        for attempt in range(2):
+            auth = await self.resolve_auth(force_refresh=(attempt == 1))
+            base_url = auth.base_url or self.config.get("base_url") or self.default_base_url
+            if not base_url:
+                raise FlowingError(
+                    f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
+            headers = self._build_headers(auth, stream=False)
+            try:
+                async with httpx.AsyncClient(timeout=resolve_timeout(self.config)) as client:
+                    resp = await client.post(
+                        f"{str(base_url).rstrip('/')}{path}", json=body, headers=headers)
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
+            except ssl.SSLError as exc:
+                # httpcore/anyio 某些 TLS 错误不会包装成 httpx.TransportError；
+                # 仍属于响应未完成的网络层故障，应归一为可重试的 NetworkError。
+                raise NetworkError(f"provider network failure: {exc}") from exc
+            except httpx.TransportError as exc:
+                raise NetworkError(f"provider network failure: {exc}") from exc
+            if resp.status_code == 401 and attempt == 0 and self._is_oauth_entry():
+                continue
+            if resp.status_code >= 400:
+                try:
+                    err_body: Any = resp.json()
+                except Exception:
+                    err_body = resp.text
+                raise _HttpResponseError(resp.status_code, err_body, dict(resp.headers))
+            return resp.json()
+        raise AssertionError("unreachable")
+
+    def _additional_headers(self) -> dict[str, str]:
+        """返回可合并到普通 POST 与 SSE 请求的厂商请求头。"""
+        return {}
+
+    def _build_headers(self, auth: Any, *, stream: bool = False) -> dict[str, str]:
+        """组装 Anthropic Messages 请求头（子类可覆写以切换 Bearer / OAuth 伪装头）。"""
+        headers: dict[str, str] = {
             "Content-Type": "application/json",
             "anthropic-version": self.anthropic_version,
         }
-        credential = self.get_credential()   # 每次发起请求前读取（凭证唯一入口）
-        if credential:
-            headers["x-api-key"] = credential
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-                resp = await client.post(
-                    f"{str(base_url).rstrip('/')}{path}", json=body, headers=headers)
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
-        except ssl.SSLError as exc:
-            # httpcore/anyio 某些 TLS 错误不会包装成 httpx.TransportError；
-            # 仍属于响应未完成的网络层故障，应归一为可重试的 NetworkError。
-            raise NetworkError(f"provider network failure: {exc}") from exc
-        except httpx.TransportError as exc:
-            raise NetworkError(f"provider network failure: {exc}") from exc
-        if resp.status_code >= 400:
-            try:
-                err_body: Any = resp.json()
-            except Exception:
-                err_body = resp.text
-            raise _HttpResponseError(resp.status_code, err_body, dict(resp.headers))
-        return resp.json()
+        if stream:
+            headers["Accept"] = "text/event-stream"
+        if auth.api_key:
+            headers["x-api-key"] = auth.api_key
+        headers.update(auth.headers)
+        headers.update(self._additional_headers())
+        merge_config_headers(headers, self.config)
+        return headers
+
+    def _cost_from_usage(self, raw_usage: dict) -> float | None:
+        """从原始 usage 提取计费金额（USD）；默认 ``None``，子类可覆写。"""
+        return None
+
+    def _provider_data_from_chunk(self, ev: dict[str, Any]) -> dict[str, Any]:
+        """提取单个 SSE 事件的厂商元数据；默认空映射。"""
+        return {}
+
+    def _map_outbound_tool_name(self, name: str) -> str:
+        """出站工具名映射钩子（供 Anthropic OAuth 大小写映射覆写）。"""
+        return name
+
+    def _build_tool_name_reverse_map(self, context: Context) -> dict[str, str]:
+        """为本次请求构造入站工具名还原表（默认空表，Anthropic OAuth 覆写）。"""
+        return {}
+
+    def _map_inbound_tool_name(
+        self, name: str, reverse_map: dict[str, str] | None = None
+    ) -> str:
+        """入站工具名映射钩子（供 Anthropic OAuth 还原工具名覆写）。"""
+        return name
 
     # ── 请求映射 ─────────────────────────────────────────────────────────
 
     def _build_request(self, context: Context, model: ModelConfig) -> dict:
         """把 ``Context`` 三字段与模型规格映射为 Anthropic Messages 请求体。"""
+        cache_retention = model._extra.get("cache_retention")
+        cache_ttl = model._extra.get("cache_ttl")
+        cc_obj: dict[str, Any] = {"type": "ephemeral"}
+        if cache_retention == "long" or cache_ttl == "1h":
+            cc_obj["ttl"] = "1h"
+
         body: dict[str, Any] = {
             "model": model.model,
             "system": [
-                # 手动前缀缓存：cache="static" 设 cache_control 必要信息；
-                # cache="dynamic" 不标记；cache="session" 不映射断点
-                # （会话冻结场景的缓存断点语义超出本 adapter 支持范围）
                 {"type": "text", "text": seg.content,
-                 **({"cache_control": {"type": "ephemeral"}}
-                    if seg.cache == "static" else {})}
+                 **({"cache_control": dict(cc_obj)}
+                    if seg.cache == "static" and cache_retention != "none" else {})}
                 for seg in context.system_prompt
             ],
             "messages": self._map_messages(context.messages),
@@ -215,16 +295,52 @@ class AnthropicMessagesProvider(Provider):
         }
         if context.tools:
             body["tools"] = [self._map_tool(d) for d in context.tools]
-        if model.thinking_budget:
+
+        # 思考配置：支持 disabled / Adaptive Thinking（Claude 4.6+）/ 传统 thinking_budget
+        thinking_type = model._extra.get("thinking_type")
+        reasoning_effort = model._extra.get("reasoning_effort") or model._extra.get("effort")
+        if thinking_type == "disabled":
+            body["thinking"] = {"type": "disabled"}
+        elif thinking_type == "adaptive":
+            body["thinking"] = {"type": "adaptive"}
+            if isinstance(reasoning_effort, str) and reasoning_effort:
+                body["output_config"] = {"effort": reasoning_effort}
+        elif model.thinking_budget:
             body["thinking"] = {"type": "enabled",
                                 "budget_tokens": model.thinking_budget}
+        elif isinstance(reasoning_effort, str) and reasoning_effort:
+            body["thinking"] = {"type": "adaptive"}
+            body["output_config"] = {"effort": reasoning_effort}
+
+        # 扩展缓存断点（tools 末尾 + 最后一条 user 消息末尾，对应 pi-ai）
+        if cache_retention != "none" and (cache_retention in ("short", "long") or cache_ttl == "1h"):
+            if body.get("tools"):
+                body["tools"][-1]["cache_control"] = dict(cc_obj)
+            if body.get("messages"):
+                for msg in reversed(body["messages"]):
+                    if msg.get("role") != "user":
+                        continue
+                    content = msg.get("content")
+                    if isinstance(content, list) and content:
+                        last_blk = content[-1]
+                        if isinstance(last_blk, dict) and last_blk.get("type") not in ("thinking", "redacted_thinking"):
+                            last_blk["cache_control"] = dict(cc_obj)
+                            break
+
+        extra_body = model._extra.get("extra_body")
+        if extra_body is not None:
+            if not isinstance(extra_body, dict):
+                raise InvalidRequestError(
+                    f"models.yaml extra_body must be a mapping, got {type(extra_body).__name__}"
+                )
+            body.update(extra_body)
         return body
 
     def _map_tool(self, definition) -> dict:
         """白名单组装：只取 name/description/parameters 三已知字段。"""
         params = definition.params_schema or {}
         return {
-            "name": definition.name,
+            "name": self._map_outbound_tool_name(definition.name),
             "description": definition.description,
             "input_schema": {
                 "type": "object",
@@ -241,13 +357,24 @@ class AnthropicMessagesProvider(Provider):
                 # StructBlock 恒投影为 json.dumps 文本（所有 adapter 统一）
                 out.append({"type": "text",
                             "text": json.dumps(block.data, ensure_ascii=False)})
-            elif isinstance(block, MediaBlock):
+            elif isinstance(block, ImageBlock):
                 out.append({
                     "type": "image",
                     "source": {"type": "base64",
                                "media_type": block.mime_type or "application/octet-stream",
                                "data": block.data},
                 })
+            elif isinstance(block, FileBlock) and (block.mime_type or "").lower() == "application/pdf":
+                out.append({
+                    "type": "document",
+                    "source": {"type": "base64",
+                               "media_type": "application/pdf",
+                               "data": block.data},
+                })
+            elif isinstance(block, MediaBlock):
+                raise InvalidRequestError(
+                    f"anthropic_messages does not support {block.type!r} media input"
+                )
             elif isinstance(block, TextBlock):
                 out.append({"type": "text", "text": block.text})
         return out
@@ -300,16 +427,31 @@ class AnthropicMessagesProvider(Provider):
             for block in msg.content:
                 if isinstance(block, ToolCallBlock):
                     content.append({"type": "tool_use", "id": block.id,
-                                    "name": block.name, "input": block.args})
+                                    "name": self._map_outbound_tool_name(block.name),
+                                    "input": block.args})
                 elif isinstance(block, ThinkingBlock):
-                    # thinking 块的 signature 为不透明签名字符串，回放原样带回
-                    content.append({"type": "thinking", "thinking": block.thinking,
-                                    "signature": block.signature or ""})
+                    if block.redacted:
+                        if block.signature:
+                            content.append({"type": "redacted_thinking",
+                                            "data": block.signature})
+                    elif block.signature:
+                        # thinking 块的 signature 为不透明签名字符串，回放原样带回
+                        content.append({"type": "thinking", "thinking": block.thinking,
+                                        "signature": block.signature})
+                    elif block.thinking and block.thinking.strip():
+                        if self.allow_unsigned_thinking:
+                            # DeepSeek 等兼容端点允许无签名 thinking 块原样回放
+                            content.append({"type": "thinking", "thinking": block.thinking})
+                        else:
+                            # 无签名（如跨模型切入或中断流）的思考块降级为文本，避免 Anthropic 400
+                            content.append({"type": "text", "text": block.thinking})
                 elif isinstance(block, StructBlock):
                     content.append({"type": "text", "text": json.dumps(
                         block.data, ensure_ascii=False)})
                 elif isinstance(block, TextBlock):
                     content.append({"type": "text", "text": block.text})
+            if not content:
+                return []
             return [{"role": "assistant", "content": content}]
         if msg.kind is MessageKind.TOOL:
             # 孤立单条 TOOL 消息：一条 user 消息含单 tool_result 块；
@@ -319,7 +461,9 @@ class AnthropicMessagesProvider(Provider):
 
     # ── 响应映射 ─────────────────────────────────────────────────────────
 
-    def _map_response(self, resp: dict) -> ProviderResponse:
+    def _map_response(
+        self, resp: dict, *, reverse_map: dict[str, str] | None = None
+    ) -> ProviderResponse:
         """录制/真实响应 dict → ``ProviderResponse`` （usage 附着到消息）。"""
         blocks: list = []
         for raw in resp.get("content") or []:
@@ -329,26 +473,19 @@ class AnthropicMessagesProvider(Provider):
             elif btype == "thinking":
                 blocks.append(ThinkingBlock(thinking=raw.get("thinking", ""),
                                             signature=raw.get("signature")))
+            elif btype == "redacted_thinking":
+                blocks.append(ThinkingBlock(thinking="",
+                                            signature=raw.get("data"),
+                                            redacted=True))
             elif btype == "tool_use":
-                blocks.append(ToolCallBlock(id=raw["id"], name=raw["name"],
-                                            args=raw.get("input") or {}))
+                blocks.append(ToolCallBlock(
+                    id=raw["id"],
+                    name=self._map_inbound_tool_name(raw["name"], reverse_map),
+                    args=raw.get("input") or {}))
         msg = Message(kind=MessageKind.PROVIDER, content=blocks)
         raw_usage = resp.get("usage")
         if raw_usage:   # Anthropic 原生 input_tokens 不含 cache，按恒等式归一组装
-            fresh = raw_usage.get("input_tokens", 0)
-            cache_read = raw_usage.get("cache_read_input_tokens", 0)
-            cache_write = raw_usage.get("cache_creation_input_tokens", 0)
-            output = raw_usage.get("output_tokens", 0)
-            msg.usage = Usage(
-                input=fresh + cache_read + cache_write,
-                fresh_input=fresh,
-                output=output,
-                cache_read=cache_read,
-                cache_write=cache_write,
-                reasoning=0,
-                total_tokens=fresh + cache_read + cache_write + output,
-                raw=dict(raw_usage),
-            )
+            msg.usage = self._usage_from_anthropic(raw_usage)
         stop_reason = resp.get("stop_reason")
         has_tool_call = any(b.type == "tool_call" for b in blocks)
         return ProviderResponse(
@@ -363,21 +500,26 @@ class AnthropicMessagesProvider(Provider):
     def _classify_error(self, exc: "_HttpResponseError") -> ProviderError:
         """HTTP 状态码 → 异常分类（分类表见包 docstring；与 openai 家族同口径）。"""
         status = exc.status_code
-        body = exc.body if isinstance(exc.body, dict) else {}
-        message = (body.get("error") or {}).get("message") or str(exc.body or exc)
-        kwargs: dict[str, Any] = {"status_code": status}
+        message = extract_error_message(exc.body, str(exc.body or exc))
+        retry_after = parse_retry_after(
+            exc.headers.get("retry-after") or exc.headers.get("Retry-After")
+        )
+        kwargs: dict[str, Any] = {
+            "status_code": status,
+            "retry_after": retry_after,
+        }
         if status in (401, 403):
             return AuthenticationError(message, **kwargs)
+        if is_quota_exhausted_error(status, exc.body, message):
+            return QuotaExhaustedError(message, **kwargs)
         if status == 429:
             return RateLimitedError(message, **kwargs)
         if status == 413:
             return RequestTooLargeError(message, **kwargs)
         if status == 400:
-            lowered = message.lower()
-            if "context" in lowered and ("length" in lowered or "window" in lowered
-                                         or "too long" in lowered):
+            if is_context_length_error(message):
                 return ContextLengthError(message, **kwargs)
-            if "content_policy" in lowered or "content policy" in lowered:
+            if is_content_policy_error(message):
                 return ContentPolicyError(message, **kwargs)
             return InvalidRequestError(message, **kwargs)
         if status >= 500:
@@ -402,11 +544,12 @@ class AnthropicMessagesProvider(Provider):
         .. seealso:: 同 :meth:`flowing.providers.Provider.generate` 契约。
         """
         body = self._build_request(context, model)
+        reverse_map = self._build_tool_name_reverse_map(context)
         try:
             resp = await self._post("/v1/messages", body)
         except _HttpResponseError as exc:
             raise self._classify_error(exc) from exc
-        return self._map_response(resp)
+        return self._map_response(resp, reverse_map=reverse_map)
 
     # ── 流式（真 SSE）：正文 / 思考 / 工具调用逐 delta ───────────────────
 
@@ -426,57 +569,28 @@ class AnthropicMessagesProvider(Provider):
         """原始 usage → 归一 :class:`flowing.providers.Usage`（Anthropic 恒等式组装，同非流式）。"""
         if not raw:
             return None
-        fresh = raw.get("input_tokens", 0)
-        cache_read = raw.get("cache_read_input_tokens", 0)
-        cache_write = raw.get("cache_creation_input_tokens", 0)
-        output = raw.get("output_tokens", 0)
+        fresh = raw.get("input_tokens") or 0
+        cache_read = raw.get("cache_read_input_tokens") or 0
+        cache_write = raw.get("cache_creation_input_tokens") or 0
+        output = raw.get("output_tokens") or 0
+        reasoning = (raw.get("output_tokens_details") or {}).get("thinking_tokens") or 0
         return Usage(
             input=fresh + cache_read + cache_write,
             fresh_input=fresh,
             output=output,
             cache_read=cache_read,
             cache_write=cache_write,
-            reasoning=0,
+            reasoning=reasoning,
             total_tokens=fresh + cache_read + cache_write + output,
             raw=dict(raw),
+            cost=self._cost_from_usage(raw),
         )
 
     def _parse_tool_input(self, raw: str) -> dict:
-        """工具参数 partial JSON 片段 → 对象；容错解析（同 openai 家族）。"""
-        s = raw.strip()
-        if not s:
-            return {}
-        try:
-            parsed = json.loads(s)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            pass
-        repaired = s
-        if not repaired.endswith("}"):
-            depth = 0
-            in_str = False
-            esc = False
-            for ch in repaired:
-                if in_str:
-                    if esc:
-                        esc = False
-                    elif ch == "\\":
-                        esc = True
-                    elif ch == '"':
-                        in_str = False
-                    continue
-                if ch == '"':
-                    in_str = True
-                elif ch in "{[":
-                    depth += 1
-                elif ch in "}]":
-                    depth -= 1
-            repaired += "}" * max(depth, 0)
-        try:
-            parsed = json.loads(repaired)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            return {}
+        """工具参数 partial JSON 片段 → 对象；委托 ``_http.parse_streaming_tool_args``。"""
+        from flowing.providers._http import parse_streaming_tool_args
+
+        return parse_streaming_tool_args(raw)
 
     async def generate_stream(
         self, context: Context, model: ModelConfig
@@ -504,37 +618,45 @@ class AnthropicMessagesProvider(Provider):
           归类上抛。
         """
         import httpx
+        from flowing.providers._http import open_stream_with_oauth_retry
 
-        base_url = self.config.get("base_url") or self.default_base_url
-        if not base_url:
-            raise FlowingError(
-                f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
-        url = f"{str(base_url).rstrip('/')}/v1/messages"
         body = self._build_request(context, model)
         body["stream"] = True
+        reverse_map = self._build_tool_name_reverse_map(context)
+
+        def _build_stream_call(auth: Any) -> tuple[str, dict[str, str], dict[str, Any]]:
+            base_url = auth.base_url or self.config.get("base_url") or self.default_base_url
+            if not base_url:
+                raise FlowingError(
+                    f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
+            url = f"{str(base_url).rstrip('/')}/v1/messages"
+            return url, self._build_headers(auth, stream=True), {"json": body}
 
         # 按 Anthropic content index 维持各块累积状态
         blocks: dict[int, dict[str, Any]] = {}
         usage_raw: dict[str, Any] = {}
         stop_reason = None
+        seen_terminal = False
+        stream_model: str | None = None
+        stream_provider_data: dict[str, Any] = {}
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-                async with client.stream("POST", url, json=body,
-                                         headers=self._stream_headers()) as resp:
-                    if resp.status_code >= 400:
-                        try:
-                            err_bytes = await resp.aread()
-                        except Exception:
-                            err_bytes = b""
-                        try:
-                            err_body = json.loads(err_bytes or b"{}")
-                        except Exception:
-                            err_body = (err_bytes or b"").decode("utf-8", "replace")
-                        raise self._classify_error(
-                            _HttpResponseError(resp.status_code, err_body,
-                                               dict(resp.headers)))
-                    async for raw_line in resp.aiter_lines():
+            async with open_stream_with_oauth_retry(
+                self, _build_stream_call, resolve_timeout(self.config)
+            ) as resp:
+                if resp.status_code >= 400:
+                    try:
+                        err_bytes = await resp.aread()
+                    except Exception:
+                        err_bytes = b""
+                    try:
+                        err_body = json.loads(err_bytes or b"{}")
+                    except Exception:
+                        err_body = (err_bytes or b"").decode("utf-8", "replace")
+                    raise self._classify_error(
+                        _HttpResponseError(resp.status_code, err_body,
+                                           dict(resp.headers)))
+                async for raw_line in resp.aiter_lines():
                         line = raw_line.strip()
                         if not line.startswith("data:"):
                             continue   # event:/空行等跳过
@@ -545,22 +667,39 @@ class AnthropicMessagesProvider(Provider):
                             ev = json.loads(data)
                         except json.JSONDecodeError:
                             continue
+                        stream_provider_data.update(self._provider_data_from_chunk(ev))
                         etype = ev.get("type")
                         if etype == "error":
                             err = ev.get("error") or {}
+                            err_type = str(err.get("type") or "")
+                            status_map = {
+                                "rate_limit_error": 429,
+                                "authentication_error": 401,
+                                "permission_error": 403,
+                                "invalid_request_error": 400,
+                                "request_too_large": 413,
+                                "overloaded_error": 529,
+                            }
                             raise self._classify_error(_HttpResponseError(
-                                502, {"error": err}))
+                                status_map.get(err_type, 502), {"error": err}))
                         if etype == "message_start":
                             msg = ev.get("message") or {}
-                            usage_raw.update(msg.get("usage") or {})
+                            if isinstance(msg.get("model"), str) and msg["model"]:
+                                stream_model = msg["model"]
+                            for k, v in (msg.get("usage") or {}).items():
+                                if v is not None:
+                                    usage_raw[k] = v
                             continue
                         if etype == "message_delta":
                             d = ev.get("delta") or {}
                             if d.get("stop_reason"):
                                 stop_reason = d["stop_reason"]
-                            usage_raw.update(ev.get("usage") or {})
+                            for k, v in (ev.get("usage") or {}).items():
+                                if v is not None:
+                                    usage_raw[k] = v
                             continue
                         if etype == "message_stop" or etype == "stream_end":
+                            seen_terminal = True
                             break
                         if etype == "ping":
                             continue
@@ -572,6 +711,7 @@ class AnthropicMessagesProvider(Provider):
                                 blocks[idx] = {
                                     "type": "thinking", "text": "",
                                     "signature": cb.get("signature"),
+                                    "sig_from_delta": False,
                                 }
                                 if cb.get("thinking"):
                                     blocks[idx]["text"] = cb["thinking"]
@@ -579,6 +719,18 @@ class AnthropicMessagesProvider(Provider):
                                         kind="thinking", text=cb["thinking"],
                                         content_index=idx,
                                         signature=cb.get("signature"))
+                            elif btype == "redacted_thinking":
+                                data_blob = cb.get("data") or ""
+                                blocks[idx] = {
+                                    "type": "redacted_thinking",
+                                    "data": data_blob,
+                                }
+                                yield ProviderDelta(
+                                    kind="thinking", text="", content_index=idx,
+                                    block=ThinkingBlock(
+                                        thinking="", signature=data_blob, redacted=True
+                                    ),
+                                )
                             elif btype == "text":
                                 blocks[idx] = {"type": "text", "text": ""}
                                 if cb.get("text"):
@@ -587,11 +739,6 @@ class AnthropicMessagesProvider(Provider):
                                         kind="text", text=cb["text"],
                                         content_index=idx)
                             elif btype == "tool_use":
-                                # args 初值：input 非空 dict 视为端点已给全量
-                                # （无 input_json_delta 的非常规端点）；空 dict
-                                # /缺失则参数走 input_json_delta 流式累积，初值
-                                # 必须为空串——否则 "{}" 前缀与后续 partial_json
-                                # 拼接成两个 JSON 对象，收尾解析失败退化为 {}。
                                 raw_input = cb.get("input")
                                 if not raw_input:
                                     args_seed = ""
@@ -602,7 +749,8 @@ class AnthropicMessagesProvider(Provider):
                                         raw_input, ensure_ascii=False)
                                 blocks[idx] = {
                                     "type": "tool_use", "id": cb.get("id"),
-                                    "name": cb.get("name"), "args": args_seed,
+                                    "name": self._map_inbound_tool_name(cb.get("name") or "", reverse_map),
+                                    "args": args_seed,
                                 }
                             continue
                         if etype == "content_block_delta":
@@ -622,15 +770,18 @@ class AnthropicMessagesProvider(Provider):
                                 text = d["thinking"]
                                 sig = slot.get("signature") if slot else None
                                 if slot is None:
-                                    slot = {"type": "thinking", "text": "", "signature": None}
+                                    slot = {"type": "thinking", "text": "", "signature": None, "sig_from_delta": False}
                                     blocks[idx] = slot
                                 slot["text"] += text
                                 # 签名附在首条 thinking delta（agent 保留首见签名）
                                 yield ProviderDelta(kind="thinking", text=text,
                                                     content_index=idx, signature=sig)
                             elif dtype == "signature_delta" and d.get("signature"):
-                                if slot is not None:
-                                    slot["signature"] = d["signature"]
+                                if slot is None:
+                                    slot = {"type": "thinking", "text": "", "signature": "", "sig_from_delta": True}
+                                    blocks[idx] = slot
+                                slot["signature"] = (slot.get("signature") or "") + d["signature"]
+                                slot["sig_from_delta"] = True
                             elif dtype == "input_json_delta" and d.get("partial_json"):
                                 if slot is None:
                                     slot = {"type": "tool_use", "id": None,
@@ -641,7 +792,18 @@ class AnthropicMessagesProvider(Provider):
                         if etype == "content_block_stop":
                             idx = ev.get("index", 0)
                             slot = blocks.get(idx)
-                            if slot and slot["type"] == "tool_use" \
+                            if slot and slot["type"] == "thinking" and slot.get("sig_from_delta"):
+                                # Anthropic 在最后一个 thinking_delta 之后才下发 signature_delta，
+                                # 在 block 结束时产出完整 ThinkingBlock 确保签名不丢失
+                                yield ProviderDelta(
+                                    kind="thinking", text="", content_index=idx,
+                                    signature=slot.get("signature"),
+                                    block=ThinkingBlock(
+                                        thinking=slot.get("text", ""),
+                                        signature=slot.get("signature"),
+                                    ),
+                                )
+                            elif slot and slot["type"] == "tool_use" \
                                     and slot.get("id") and slot.get("name"):
                                 yield ProviderDelta(
                                     kind="tool_use", text="", content_index=idx,
@@ -657,12 +819,16 @@ class AnthropicMessagesProvider(Provider):
         except httpx.TransportError as exc:
             raise NetworkError(f"provider network failure: {exc}") from exc
 
-        # 末帧：usage + finish_reason（Anthropic 流式 usage 由 message_start 与
-        # message_delta 合并）。content_index 取未用过的空闲下标——避免覆盖
-        # 已累积的思考/正文块（思考-only/思考+工具场景无 text 时极易撞 index 0）。
+        if not seen_terminal and stop_reason is None:
+            raise NetworkError(
+                "Anthropic Messages stream ended unexpectedly before message_stop"
+            )
+
         free_index = (max(blocks) + 1) if blocks else 0
+        stream_provider_data["stop_reason"] = stop_reason
         yield ProviderDelta(
             kind="text", text="", content_index=free_index,
             usage=self._usage_from_anthropic(usage_raw) if usage_raw else None,
-            provider_data={"stop_reason": stop_reason},
+            provider_data=stream_provider_data,
+            model=stream_model,
         )

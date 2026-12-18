@@ -2380,6 +2380,14 @@ class Runtime:
             except Exception:
                 _logger.exception(
                     "plugin %s raised during shutdown; continuing with remaining shutdown", getattr(plugin, "name", "?"))
+        # 释放已懒创建的 Provider 异步资源（尽力收尾，不阻断后续状态排空）
+        if getattr(self, "provider_registry", None) is not None:
+            try:
+                await self.provider_registry.aclose()
+            except Exception:
+                _logger.exception(
+                    "provider_registry.aclose() raised during shutdown; continuing"
+                )
         # 关闭全部全局状态视图（drain 排空 + 停写任务——排空屏障点；在插件
         # 收尾之后，插件 shutdown() 中仍可写全局状态）
         for view in self._states.values():

@@ -50,11 +50,22 @@ from flowing.errors import (
     NetworkError,
     ProviderError,
     ProviderTimeoutError,
+    QuotaExhaustedError,
     RateLimitedError,
     RequestTooLargeError,
     ServerError,
 )
+from flowing.providers._http import (
+    extract_error_message,
+    is_content_policy_error,
+    is_context_length_error,
+    is_quota_exhausted_error,
+    merge_config_headers,
+    parse_retry_after,
+    resolve_timeout,
+)
 from flowing.message import (
+    ImageBlock,
     MediaBlock,
     Message,
     MessageKind,
@@ -184,6 +195,16 @@ class OpenAIResponsesProvider(Provider):
     known_model_fields: ClassVar[frozenset[str]] = frozenset()
     model_fields: ClassVar[tuple[ModelConfigField, ...]] = (
         ModelConfigField(
+            name="reasoning.effort",
+            prompt="Reasoning effort (low/medium/high/xhigh)",
+            parser=str,
+        ),
+        ModelConfigField(
+            name="reasoning.summary",
+            prompt="Reasoning summary mode (auto/concise/detailed)",
+            parser=str,
+        ),
+        ModelConfigField(
             name="extra_body",
             prompt="Additional request fields (YAML mapping)",
             parser=_parse_extra_body,
@@ -204,43 +225,56 @@ class OpenAIResponsesProvider(Provider):
 
     # ── 网络点（唯一）──────────────────────────────────────────────────
 
-    async def _post(self, path: str, body: dict) -> dict:
-        """发起一次 POST 并返回解析后的 JSON（唯一网络点，子类/测试可覆写）。
+    def _additional_headers(self) -> dict[str, str]:
+        """返回可合并到普通 POST 与 SSE 请求的厂商请求头。"""
+        return {}
 
-        行为边界：非 2xx → :class:`_HttpResponseError` （归类在调用方）；
-        超时 → :class:`ProviderTimeoutError`；传输层失败 →
-        :class:`NetworkError`。每次调用新建 ``httpx.AsyncClient``，
-        不跨请求复用连接池。
-        """
+    def _build_headers(self, auth: Any, *, stream: bool = False) -> dict[str, str]:
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if stream:
+            headers["Accept"] = "text/event-stream"
+        if auth.api_key:
+            headers["Authorization"] = f"Bearer {auth.api_key}"
+        headers.update(auth.headers)
+        headers.update(self._additional_headers())
+        merge_config_headers(headers, self.config)
+        return headers
+
+    def _endpoint_path(self, model: ModelConfig) -> str:
+        """返回请求路径（子类如 Codex / Azure 可覆写）。"""
+        return "/responses"
+
+    async def _post(self, path: str, body: dict) -> dict:
+        """发起一次 POST 并返回解析后的 JSON（唯一网络点，子类/测试可覆写）。"""
         import httpx
 
-        base_url = self.config.get("base_url") or self.default_base_url
-        if not base_url:
-            raise FlowingError(
-                f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
-        headers = {"Content-Type": "application/json"}
-        credential = self.get_credential()   # 每次发起请求前读取（凭证唯一入口）
-        if credential:
-            headers["Authorization"] = f"Bearer {credential}"
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-                resp = await client.post(
-                    f"{str(base_url).rstrip('/')}{path}", json=body, headers=headers)
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
-        except ssl.SSLError as exc:
-            # httpcore/anyio 某些 TLS 错误不会包装成 httpx.TransportError；
-            # 仍属于响应未完成的网络层故障，应归一为可重试的 NetworkError。
-            raise NetworkError(f"provider network failure: {exc}") from exc
-        except httpx.TransportError as exc:
-            raise NetworkError(f"provider network failure: {exc}") from exc
-        if resp.status_code >= 400:
+        for attempt in range(2):
+            auth = await self.resolve_auth(force_refresh=(attempt == 1))
+            base_url = auth.base_url or self.config.get("base_url") or self.default_base_url
+            if not base_url:
+                raise FlowingError(
+                    f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
+            headers = self._build_headers(auth, stream=False)
             try:
-                err_body: Any = resp.json()
-            except Exception:
-                err_body = resp.text
-            raise _HttpResponseError(resp.status_code, err_body, dict(resp.headers))
-        return resp.json()
+                async with httpx.AsyncClient(timeout=resolve_timeout(self.config)) as client:
+                    resp = await client.post(
+                        f"{str(base_url).rstrip('/')}{path}", json=body, headers=headers)
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
+            except ssl.SSLError as exc:
+                raise NetworkError(f"provider network failure: {exc}") from exc
+            except httpx.TransportError as exc:
+                raise NetworkError(f"provider network failure: {exc}") from exc
+            if resp.status_code == 401 and attempt == 0 and self._is_oauth_entry():
+                continue
+            if resp.status_code >= 400:
+                try:
+                    err_body: Any = resp.json()
+                except Exception:
+                    err_body = resp.text
+                raise _HttpResponseError(resp.status_code, err_body, dict(resp.headers))
+            return resp.json()
+        raise AssertionError("unreachable")
 
     # ── 请求映射（Context → /responses 请求体）──────────────────────────
 
@@ -263,6 +297,21 @@ class OpenAIResponsesProvider(Provider):
             body["tools"] = [self._map_tool(d) for d in context.tools]
         if model.max_output_tokens is not None:
             body["max_output_tokens"] = model.max_output_tokens
+
+        # 思考强度与摘要配置（对应 pi-ai openai-responses-shared.ts）
+        effort = model._extra.get("reasoning.effort") or model._extra.get("reasoning_effort")
+        summary = model._extra.get("reasoning.summary") or model._extra.get("reasoning_summary")
+        if effort or summary:
+            reasoning_obj: dict[str, Any] = {}
+            if isinstance(effort, str) and effort:
+                reasoning_obj["effort"] = effort
+            if isinstance(summary, str) and summary:
+                reasoning_obj["summary"] = summary
+            elif reasoning_obj:
+                reasoning_obj["summary"] = "auto"
+            if reasoning_obj:
+                body["reasoning"] = reasoning_obj
+
         extra_body = model._extra.get("extra_body")
         if extra_body is not None:
             if not isinstance(extra_body, dict):
@@ -305,11 +354,15 @@ class OpenAIResponsesProvider(Provider):
         """user 系消息的内容位：``input_text`` / ``input_image`` 混合 parts。"""
         content: list[dict[str, Any]] = []
         for block in msg.content:
-            if isinstance(block, MediaBlock):
+            if isinstance(block, ImageBlock):
                 mime = block.mime_type or "application/octet-stream"
                 content.append({
                     "type": "input_image", "detail": "auto",
                     "image_url": f"data:{mime};base64,{block.data}"})
+            elif isinstance(block, MediaBlock):
+                raise InvalidRequestError(
+                    f"openai_responses does not support {block.type!r} media input"
+                )
             elif isinstance(block, StructBlock):
                 # StructBlock 恒投影为 json.dumps 文本（所有 adapter 统一）
                 content.append({"type": "input_text",
@@ -341,7 +394,7 @@ class OpenAIResponsesProvider(Provider):
                         item = json.loads(block.signature)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(item, dict):
+                    if isinstance(item, dict) and item.get("type") == "reasoning":
                         output.append(item)
                 elif isinstance(block, StructBlock) or isinstance(block, TextBlock):
                     text = (block.text if isinstance(block, TextBlock)
@@ -362,10 +415,17 @@ class OpenAIResponsesProvider(Provider):
             text, media = self._map_content_blocks(msg)
             result: Any = text
             if media:
-                result = ([{"type": "input_text", "text": text}] if text else []) + [
-                    {"type": "input_image", "detail": "auto",
-                     "image_url": f"data:{m.mime_type or 'application/octet-stream'};base64,{m.data}"}
-                    for m in media]
+                media_parts: list[dict[str, Any]] = []
+                for m in media:
+                    if not isinstance(m, ImageBlock):
+                        raise InvalidRequestError(
+                            f"openai_responses does not support {m.type!r} media input"
+                        )
+                    media_parts.append({
+                        "type": "input_image", "detail": "auto",
+                        "image_url": f"data:{m.mime_type or 'application/octet-stream'};base64,{m.data}",
+                    })
+                result = ([{"type": "input_text", "text": text}] if text else []) + media_parts
             return [{"type": "function_call_output",
                      "call_id": msg.tool_call_id, "output": result}]
         if msg.kind is MessageKind.SYSTEM:
@@ -426,29 +486,31 @@ class OpenAIResponsesProvider(Provider):
     def _classify_error(self, exc: "_HttpResponseError") -> ProviderError:
         """HTTP 状态码 → 异常分类（分类表见包 docstring；不重试不兜底）。"""
         status = exc.status_code
-        body = exc.body if isinstance(exc.body, dict) else {}
-        message = (body.get("error") or {}).get("message") or str(exc.body or exc)
-        retry_after = exc.headers.get("retry-after")
+        message = extract_error_message(exc.body, str(exc.body or exc))
+        retry_after = parse_retry_after(
+            exc.headers.get("retry-after") or exc.headers.get("Retry-After")
+        )
         kwargs: dict[str, Any] = {
             "status_code": status,
-            "retry_after": float(retry_after) if retry_after else None,
+            "retry_after": retry_after,
         }
         if status in (401, 403):
             return AuthenticationError(message, **kwargs)
+        if is_quota_exhausted_error(status, exc.body, message):
+            return QuotaExhaustedError(message, **kwargs)
         if status == 429:
             return RateLimitedError(message, **kwargs)
         if status == 413:
             return RequestTooLargeError(message, **kwargs)
         if status == 400:
-            # 上下文溢出 / 内容策略是 400 的特化：按已知错误文案模式识别
-            lowered = message.lower()
-            if "context length" in lowered or "context_length" in lowered \
-                    or "maximum context" in lowered:
+            if is_context_length_error(message):
                 return ContextLengthError(message, **kwargs)
-            if "content_policy" in lowered or "content policy" in lowered:
+            if is_content_policy_error(message):
                 return ContentPolicyError(message, **kwargs)
             return InvalidRequestError(message, **kwargs)
         if status == 422:
+            if is_context_length_error(message):
+                return ContextLengthError(message, **kwargs)
             return InvalidRequestError(message, **kwargs)
         if status >= 500:
             return ServerError(message, **kwargs)
@@ -459,47 +521,31 @@ class OpenAIResponsesProvider(Provider):
     async def generate(
         self, context: Context, model: ModelConfig
     ) -> ProviderResponse:
-        """非流式单次生成（映射 / 错误归类见各 ``_*`` 方法）。
-
-        .. rubric:: 行为要点
-
-        - 把组装好的上下文映射为 ``/responses`` 请求体并 POST 到
-          ``/responses``；非 2xx 响应经错误归类映射为
-          :mod:`flowing.errors` 中的明确类型后上抛（不重试、不兜底）。
-        - 2xx 响应映射为 :class:`ProviderResponse`，用量附着到
-          ``message.usage``。
-
-        .. seealso:: 同 :meth:`flowing.providers.Provider.generate` 契约。
-        """
         body = self._build_request(context, model)
         try:
-            resp = await self._post("/responses", body)
+            resp = await self._post(self._endpoint_path(model), body)
         except _HttpResponseError as exc:
             raise self._classify_error(exc) from exc
         return self._map_response(resp)
 
     def _usage_from_raw(self, raw_usage: dict) -> "Usage | None":
-        """原始 usage dict → 归一 :class:`flowing.providers.Usage`（流 / 非流共用，口径一致）。
-
-        ``input_tokens`` 含 cache 读（毛输入），``cached_tokens`` 取
-        ``input_tokens_details.cached_tokens``；推理 token 取
-        ``output_tokens_details.reasoning_tokens``。
-        """
         if not raw_usage:
             return None
         details = raw_usage.get("input_tokens_details") or {}
         cached = details.get("cached_tokens") or 0
-        prompt = raw_usage.get("input_tokens", 0)
-        completion = raw_usage.get("output_tokens", 0)
+        cache_write = details.get("cache_write_tokens") or 0
+        prompt = raw_usage.get("input_tokens") or 0
+        completion = raw_usage.get("output_tokens") or 0
+        reasoning = (raw_usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0
+        total = raw_usage.get("total_tokens")
         return Usage(
             input=prompt,
-            fresh_input=prompt - cached,   # input_tokens 含 cache 读
+            fresh_input=max(0, prompt - cached - cache_write),
             output=completion,
             cache_read=cached,
-            cache_write=0,
-            reasoning=(raw_usage.get("output_tokens_details") or {}).get(
-                "reasoning_tokens", 0),
-            total_tokens=raw_usage.get("total_tokens", prompt + completion),
+            cache_write=cache_write,
+            reasoning=reasoning,
+            total_tokens=total if isinstance(total, int) else (prompt + completion),
             raw=dict(raw_usage),
         )
 
@@ -515,51 +561,10 @@ class OpenAIResponsesProvider(Provider):
         return headers
 
     def _parse_tool_args(self, raw: str) -> dict:
-        """流式累积的工具参数 → 对象；JSON 容错（坏转义/残缺 → 尽力修复）。
+        """流式累积的工具参数 → 对象；委托 ``_http.parse_streaming_tool_args``。"""
+        from flowing.providers._http import parse_streaming_tool_args
 
-        与 pi-ai ``parseStreamingJson`` 同思路：先严格解析，失败则做浅层
-        修复（剥离尾随逗号 / 补闭合），仍失败回退 ``{}`` 不抛异常——流式
-        下工具参数可能被 finish 截断，不应让回合崩溃。非流式路径
-        (``_map_response``) 保持严格（参数残缺属上游缺陷，明确报错）。
-        """
-        s = raw.strip()
-        if not s:
-            return {}
-        try:
-            parsed = json.loads(s)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            pass
-        repaired = s
-        if not repaired.endswith("}"):
-            # 补闭合：数一下未配对的开括号/方括号（跳过字符串字面量内）
-            depth = 0
-            in_str = False
-            esc = False
-            for ch in repaired:
-                if in_str:
-                    if esc:
-                        esc = False
-                    elif ch == "\\":
-                        esc = True
-                    elif ch == '"':
-                        in_str = False
-                    continue
-                if ch == '"':
-                    in_str = True
-                elif ch in "{[":
-                    depth += 1
-                elif ch in "}]":
-                    depth -= 1
-            repaired += "}" * max(depth, 0)
-        # 容错：坏转义（如裸换行在字符串里）走 partial 解析前先剥掉非法控制符
-        try:
-            parsed = json.loads(repaired)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            pass
-        # 终极兜底：不抛，返回 {}（宁可空参数也不崩回合）
-        return {}
+        return parse_streaming_tool_args(raw)
 
     async def generate_stream(
         self, context: Context, model: ModelConfig
@@ -597,19 +602,26 @@ class OpenAIResponsesProvider(Provider):
           事件里的 status 字段、缺省 400）。
         """
         import httpx
+        from flowing.providers._http import open_stream_with_oauth_retry
 
-        base_url = self.config.get("base_url") or self.default_base_url
-        if not base_url:
-            raise FlowingError(
-                f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
-        url = f"{str(base_url).rstrip('/')}/responses"
         body = self._build_request(context, model)
         body["stream"] = True
 
+        def _build_stream_call(auth: Any) -> tuple[str, dict[str, str], dict[str, Any]]:
+            base_url = auth.base_url or self.config.get("base_url") or self.default_base_url
+            if not base_url:
+                raise FlowingError(
+                    f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
+            url = f"{str(base_url).rstrip('/')}{self._endpoint_path(model)}"
+            return url, self._build_headers(auth, stream=True), {"json": body}
+
         cidx = {"next": 0}
-        cur = {"kind": None, "idx": None, "call_id": None, "name": None,
-               "args": ""}   # 当前 output item 的累积槽
+        # 按 output_index 维护并发/交错输出项，同时保留 last_slot 兼容省略 output_index 的事件
+        slots: dict[int, dict[str, Any]] = {}
+        last_slot: dict[str, Any] = {"v": None}
         status = None
+        seen_terminal = False
+        stream_model: str | None = None
         last_usage: dict | None = None
 
         async def _alloc() -> int:
@@ -617,23 +629,29 @@ class OpenAIResponsesProvider(Provider):
             cidx["next"] += 1
             return i
 
+        def _get_slot(ev: dict[str, Any]) -> dict[str, Any] | None:
+            oi = ev.get("output_index")
+            if isinstance(oi, int) and oi in slots:
+                return slots[oi]
+            return last_slot["v"]
+
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-                async with client.stream("POST", url, json=body,
-                                         headers=self._stream_headers()) as resp:
-                    if resp.status_code >= 400:
-                        try:
-                            err_bytes = await resp.aread()
-                        except Exception:
-                            err_bytes = b""
-                        try:
-                            err_body = json.loads(err_bytes or b"{}")
-                        except Exception:
-                            err_body = (err_bytes or b"").decode("utf-8", "replace")
-                        raise self._classify_error(
-                            _HttpResponseError(resp.status_code, err_body,
-                                               dict(resp.headers)))
-                    async for raw_line in resp.aiter_lines():
+            async with open_stream_with_oauth_retry(
+                self, _build_stream_call, resolve_timeout(self.config)
+            ) as resp:
+                if resp.status_code >= 400:
+                    try:
+                        err_bytes = await resp.aread()
+                    except Exception:
+                        err_bytes = b""
+                    try:
+                        err_body = json.loads(err_bytes or b"{}")
+                    except Exception:
+                        err_body = (err_bytes or b"").decode("utf-8", "replace")
+                    raise self._classify_error(
+                        _HttpResponseError(resp.status_code, err_body,
+                                           dict(resp.headers)))
+                async for raw_line in resp.aiter_lines():
                         line = raw_line.strip()
                         if not line.startswith("data:"):
                             continue   # event:/空行等跳过
@@ -644,78 +662,98 @@ class OpenAIResponsesProvider(Provider):
                             ev = json.loads(data)
                         except json.JSONDecodeError:
                             continue
+                        if not isinstance(ev, dict):
+                            continue
                         etype = ev.get("type")
-                        if etype == "response.output_item.added":
+                        if etype == "response.created":
+                            r = ev.get("response") or {}
+                            if isinstance(r.get("model"), str) and r["model"]:
+                                stream_model = r["model"]
+                        elif etype == "response.output_item.added":
                             item = ev.get("item") or {}
                             itype = item.get("type")
                             if itype in ("reasoning", "message", "function_call"):
-                                cur["kind"] = itype
-                                cur["idx"] = await _alloc()   # 首现顺序分配
-                                if itype == "function_call":
-                                    cur["call_id"] = item.get("call_id")
-                                    cur["name"] = item.get("name")
-                                    cur["args"] = item.get("arguments") or ""
+                                slot = {
+                                    "kind": itype,
+                                    "idx": await _alloc(),
+                                    "call_id": item.get("call_id") if itype == "function_call" else None,
+                                    "name": item.get("name") if itype == "function_call" else None,
+                                    "args": (item.get("arguments") or "") if itype == "function_call" else "",
+                                }
+                                oi = ev.get("output_index")
+                                if isinstance(oi, int):
+                                    slots[oi] = slot
+                                last_slot["v"] = slot
                         elif etype in ("response.reasoning_summary_text.delta",
                                        "response.reasoning_text.delta"):
-                            if cur["kind"] == "reasoning" and ev.get("delta"):
+                            slot = _get_slot(ev)
+                            if slot and slot["kind"] == "reasoning" and ev.get("delta"):
                                 yield ProviderDelta(
                                     kind="thinking", text=ev["delta"],
-                                    content_index=cur["idx"])
+                                    content_index=slot["idx"])
                         elif etype == "response.reasoning_summary_part.done":
-                            if cur["kind"] == "reasoning":
-                                # 段间分隔：与非流式 summary 的 "\n\n" 拼接口径一致
+                            slot = _get_slot(ev)
+                            if slot and slot["kind"] == "reasoning":
                                 yield ProviderDelta(
                                     kind="thinking", text="\n\n",
-                                    content_index=cur["idx"])
+                                    content_index=slot["idx"])
                         elif etype in ("response.output_text.delta",
                                        "response.refusal.delta"):
-                            if cur["kind"] == "message" and ev.get("delta"):
+                            slot = _get_slot(ev)
+                            if slot and slot["kind"] == "message" and ev.get("delta"):
                                 yield ProviderDelta(
                                     kind="text", text=ev["delta"],
-                                    content_index=cur["idx"])
+                                    content_index=slot["idx"])
                         elif etype == "response.function_call_arguments.delta":
-                            if cur["kind"] == "function_call":
-                                cur["args"] += ev.get("delta") or ""
+                            slot = _get_slot(ev)
+                            if slot and slot["kind"] == "function_call":
+                                slot["args"] += ev.get("delta") or ""
                         elif etype == "response.function_call_arguments.done":
-                            if cur["kind"] == "function_call":
-                                cur["args"] = ev.get("arguments") or cur["args"]
+                            slot = _get_slot(ev)
+                            if slot and slot["kind"] == "function_call":
+                                slot["args"] = ev.get("arguments") or slot["args"]
                         elif etype == "response.output_item.done":
                             item = ev.get("item") or {}
                             itype = item.get("type")
-                            if itype == "reasoning" and cur["kind"] == "reasoning":
-                                # 空文本 thinking delta 携带签名：agent 保留首见
-                                # 签名进 ThinkingBlock.signature（多轮原样回放）
+                            slot = _get_slot(ev)
+                            if itype == "reasoning" and slot and slot["kind"] == "reasoning":
                                 yield ProviderDelta(
                                     kind="thinking", text="",
-                                    content_index=cur["idx"],
+                                    content_index=slot["idx"],
                                     signature=json.dumps(item, ensure_ascii=False))
                             elif itype == "function_call":
-                                if cur["kind"] == "function_call":
-                                    args = self._parse_tool_args(cur["args"])
-                                    call_id = cur["call_id"]
-                                    name = cur["name"]
+                                if slot and slot["kind"] == "function_call":
+                                    raw_args = slot["args"] or item.get("arguments") or ""
+                                    args = self._parse_tool_args(raw_args)
+                                    call_id = slot["call_id"] or item.get("call_id")
+                                    name = slot["name"] or item.get("name")
+                                    idx = slot["idx"]
                                 else:
-                                    # 防御路径（done 先于 added）：以事件 item 为准
                                     args = self._parse_tool_args(
                                         item.get("arguments") or "")
                                     call_id = item.get("call_id")
                                     name = item.get("name")
+                                    idx = await _alloc()
                                 if call_id and name:
-                                    idx = cur["idx"]
-                                    if idx is None:
-                                        idx = await _alloc()
                                     yield ProviderDelta(
                                         kind="tool_use", text="",
                                         content_index=idx,
                                         block=ToolCallBlock(
                                             id=call_id, name=name, args=args))
-                            cur["kind"] = None
-                        elif etype in ("response.completed", "response.incomplete"):
+                            oi = ev.get("output_index")
+                            if isinstance(oi, int):
+                                slots.pop(oi, None)
+                            if slot is last_slot["v"]:
+                                last_slot["v"] = None
+                        elif etype in ("response.completed", "response.incomplete", "response.done"):
+                            seen_terminal = True
                             response = ev.get("response") or {}
                             status = response.get("status")
+                            if isinstance(response.get("model"), str) and response["model"]:
+                                stream_model = response["model"]
                             if response.get("usage") is not None:
                                 last_usage = response["usage"]
-                            break   # 流以 completed 为止
+                            break   # 流以 completed/done 为止
                         elif etype in ("response.failed", "error"):
                             err = ev.get("error")
                             if err is None:
@@ -723,20 +761,25 @@ class OpenAIResponsesProvider(Provider):
                                     "code": ev.get("code"),
                                     "message": ev.get("message"),
                                 }
+                            raw_status = ev.get("status")
+                            status_code = raw_status if isinstance(raw_status, int) else 400
                             raise self._classify_error(_HttpResponseError(
-                                ev.get("status", 400), {"error": err}, {}))
+                                status_code, {"error": err}, {}))
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
         except ssl.SSLError as exc:
-            # 见 _post：部分 TLS 错误会从 httpcore 直接透出。
             raise NetworkError(f"provider network failure: {exc}") from exc
         except httpx.TransportError as exc:
             raise NetworkError(f"provider network failure: {exc}") from exc
 
-        # 末帧：usage + status。content_index 取未使用下标——末帧只载
-        # usage/status，不污染已累积块
+        if not seen_terminal:
+            raise NetworkError(
+                "OpenAI Responses stream ended unexpectedly before response.completed"
+            )
+
         yield ProviderDelta(
             kind="text", text="", content_index=cidx["next"],
             usage=self._usage_from_raw(last_usage) if last_usage else None,
             provider_data={"stop_reason": status},
+            model=stream_model,
         )

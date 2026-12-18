@@ -66,7 +66,7 @@ async def main(user_name: str | None = None) -> Runtime:
 Provider 与 Model 可作为用户级配置供多个项目共用。首次配置时，运行
 `flowing-config providers add`，在配置路径提示处直接回车，添加 DeepSeek Provider；
 API key 填写 `env.DEEPSEEK_API_KEY`。随后运行 `flowing-config models add`，同样
-使用默认路径，将条目名设为 `deepseek-flash`，选择刚添加的 Provider，并登记 API 模型 ID `deepseek-v4-flash`。
+使用默认路径，将条目名设为 `deepseek-flash`，选择刚添加的 Provider，并登记 API 模型 ID `deepseek-v4-flash`（其余推荐参数按需填写或回车跳过）。若使用支持 OAuth 订阅登录的适配器（如 `anthropic`、`openai-codex`、`github-copilot` 等），可在 `providers add` 中选择 OAuth 认证或之后运行 `flowing-config providers login <slot>`。
 
 默认用户级配置位于 `~/.flowing/providers.yaml` 与 `~/.flowing/models.yaml`；
 `FLOWING_CONFIG_HOME` 可指定另一用户级配置目录。Runtime 会自动读取这些配置，

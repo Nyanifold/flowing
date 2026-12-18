@@ -65,4 +65,15 @@ class KimiCodingAnthropicProvider(AnthropicMessagesProvider):
     """
 
     name: ClassVar[str] = "kimi-coding-anthropic"
+    oauth_flow_id: ClassVar[str] = "kimi-coding"
     default_base_url: ClassVar[str | None] = "https://api.kimi.com/coding"
+
+    def _build_headers(self, auth, *, stream: bool = False) -> dict[str, str]:
+        headers = super()._build_headers(auth, stream=stream)
+        # OAuth 模式下 KimiCodingOAuthFlow.to_auth 已写入 Authorization: Bearer，
+        # 移除重复的 x-api-key 头避免同时发送双认证头
+        if "Authorization" in headers and "x-api-key" in headers:
+            auth_cfg = self.config.get("auth")
+            if isinstance(auth_cfg, dict) and auth_cfg.get("type") == "oauth":
+                headers.pop("x-api-key", None)
+        return headers

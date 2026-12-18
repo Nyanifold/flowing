@@ -258,7 +258,10 @@ async def test_openrouter_http_errors_are_classified(status, body, error_type):
 def test_openrouter_metadata_header_is_shared_by_sync_and_stream_paths():
     provider = _MockOpenRouter()
     assert provider._additional_headers() == {
-        "X-OpenRouter-Metadata": "enabled"}
+        "X-OpenRouter-Metadata": "enabled",
+        "HTTP-Referer": "https://github.com/Nyanifold/flowing",
+        "X-OpenRouter-Title": "Flowing",
+    }
     assert provider._stream_headers()["X-OpenRouter-Metadata"] == "enabled"
     assert provider._stream_headers()["Authorization"] == "Bearer test-key"
 

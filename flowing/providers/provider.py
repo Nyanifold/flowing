@@ -12,10 +12,12 @@
 :class:`ProviderRegistry` 与 providers.yaml 加载器
 :func:`load_provider_candidates`。
 
-adapter 继承树的三个格式家族基类与内置厂商 adapter 分别在
+adapter 继承树的五个格式家族基类与内置厂商 adapter 分别在
 :mod:`flowing.providers.openai_completions`、
-:mod:`flowing.providers.openai_responses` 与
-:mod:`flowing.providers.anthropic_messages`；
+:mod:`flowing.providers.openai_responses`、
+:mod:`flowing.providers.anthropic_messages`、
+:mod:`flowing.providers.google_genai` 与
+:mod:`flowing.providers.bedrock_converse`；
 包级契约（显式继承树、懒创建、adapter 与条目两层术语、providers.yaml
 schema、异常分类、凭证安全边界）见 :mod:`flowing.providers` 包
 docstring。
@@ -377,6 +379,8 @@ class ProviderDelta:
     非流式路径不经过本字段（:meth:`Provider.generate` 的响应直接携带
     ``provider_data``）。
     """
+    model: str | None = None
+    """响应侧实际模型 ID（可选；如 OpenRouter ``auto`` 路由后的真实模型 ID）。"""
 
 
 @dataclass
@@ -458,6 +462,8 @@ class Usage:
     dict——逐次原始字段的消费方走 ``after_provider_gen``）。参见
     :class:`flowing.providers.Usage`。
     """
+    cost: float | None = None
+    """provider 上报的实际计费金额（USD，如 OpenRouter ``usage.cost`` / BYOK 合并成本）；未上报为 ``None``。"""
 
 
 @dataclass
@@ -635,7 +641,8 @@ class Provider(ABC):
     .. seealso::
 
         :class:`OpenAICompletionsProvider` / :class:`OpenAIResponsesProvider` /
-        :class:`AnthropicMessagesProvider` 三个框架基类（决定 ``api_format``）。
+        :class:`AnthropicMessagesProvider` / :class:`GoogleGenAIProvider` /
+        :class:`BedrockConverseProvider` 五个框架基类（决定 ``api_format``）。
         :class:`ProviderConfigField` adapter 配置字段的说明。
         :class:`ModelConfigField` 按模型 ID 展示的参数提示。
         :func:`provider_adapters` 已注册 adapter 的只读枚举。
@@ -779,9 +786,8 @@ class Provider(ABC):
         :raises flowing.errors.RequestTooLargeError:
             请求体字节超限（HTTP 413）。不可重试。
         :raises flowing.errors.QuotaExhaustedError:
-            配额 / 余额耗尽。不可重试（内置 adapter 对 429 一律归类为
-            ``RateLimitedError``，不区分配额耗尽——本类属分类体系，供
-            能区分的 adapter 使用）。
+            配额 / 余额耗尽。不可重试（HTTP 402 或含明确计费/余额耗尽
+            错误码/短语的响应，与瞬时限流 ``RateLimitedError`` 区分）。
 
         .. seealso::
 
@@ -900,16 +906,59 @@ class Provider(ABC):
           :class:`flowing.errors.AuthenticationError`）。
         - 安全边界：返回值禁止写入消息、``_provided``、日志与任何落盘
           文件。
-        - 不支持凭证刷新——凭证静态绑定于构造期；过期 / 失效由请求路径
-          报错（通常映射为
-          :class:`flowing.errors.AuthenticationError`），框架不自动
-          刷新，也不提供刷新钩子。
+        - 本方法仅返回静态凭证（``api_key`` 等）；OAuth 槽位凭证的按需
+          刷新与 401 单次强制刷新走异步 :meth:`resolve_auth`。
 
         .. seealso::
 
+            :meth:`resolve_auth` 异步凭证解析与 OAuth 刷新入口。
             :class:`ProviderConfig` 凭证的来源容器。
         """
         return self.config.get("api_key")
+
+    def _is_oauth_entry(self) -> bool:
+        """判断当前条目是否配置为 OAuth 认证模式。"""
+        auth_cfg = self.config.get("auth")
+        return isinstance(auth_cfg, dict) and auth_cfg.get("type") == "oauth"
+
+    async def resolve_auth(self, *, force_refresh: bool = False) -> Any:
+        """异步解析本次请求的认证信息（``ResolvedAuth``）。
+
+        - 若条目配置了 ``auth: {type: oauth, slot: <name>}``，从
+          ``$FLOWING_CONFIG_HOME/credentials/<slot>.json`` 读取并按需加锁刷新；
+          刷新失败或槽位缺失时直接抛 :class:`flowing.errors.AuthenticationError`，
+          **绝不静默回退**到 ``api_key`` 或环境变量。
+        - 否则回退到同步 :meth:`get_credential` 包装为 ``ResolvedAuth(api_key=...)``。
+        """
+        from flowing.errors import AuthenticationError
+        from flowing.providers._oauth import (
+            ResolvedAuth,
+            default_slot_store,
+            get_oauth_flow,
+        )
+
+        auth_cfg = self.config.get("auth")
+        if isinstance(auth_cfg, dict) and auth_cfg.get("type") == "oauth":
+            slot = auth_cfg.get("slot")
+            if not isinstance(slot, str) or not slot.strip():
+                raise AuthenticationError(
+                    "OAuth provider entry must declare a non-empty auth.slot"
+                )
+            flow_name = auth_cfg.get("flow") or getattr(self, "oauth_flow_id", None) or getattr(self, "name", "")
+            flow = get_oauth_flow(str(flow_name))
+            if flow is None:
+                raise AuthenticationError(
+                    f"No OAuth flow registered for provider {flow_name!r}"
+                )
+            cred = await default_slot_store().resolve_credential(
+                slot, flow, force_refresh=force_refresh,
+            )
+            return flow.to_auth(cred)
+        return ResolvedAuth(api_key=self.get_credential())
+
+    async def aclose(self) -> None:
+        """释放 Provider 持有的异步资源（如复用 HTTP 连接池）。默认 no-op。"""
+        return None
 
     @classmethod
     def config_fields_for(cls) -> tuple[ProviderConfigField, ...]:
@@ -1190,6 +1239,15 @@ class ProviderRegistry:
         self._candidates = candidates
         self._instances = {}
 
+    async def aclose(self) -> None:
+        """关闭全部已实例化 Provider 的异步资源（如连接池），清空实例缓存。"""
+        instances = list(self._instances.values())
+        self._instances.clear()
+        for inst in instances:
+            aclose_fn = getattr(inst, "aclose", None)
+            if aclose_fn is not None:
+                await aclose_fn()
+
     def get(self, name: str) -> Provider:
         """取条目实例（首次懒创建并缓存）；未知条目名抛 ``KeyError``。
 
@@ -1220,13 +1278,11 @@ _ENV_REF_RE = re.compile(r"\{\{env\.([A-Za-z_][A-Za-z0-9_]*)\}\}")
 
 
 def _substitute_env(value: Any, *, entry: str) -> Any:
-    """对字符串值做 ``{{env.VAR}}`` 全局替换；缺失替换为空串并告警。
-
-    仅 ``str`` 类型值参与替换（全局替换）；环境变量缺失时替换为**空串**
-    并 ``warnings.warn`` 告警（消息含变量名与条目名）——加载不中断，
-    配多个条目只用一个时，其余条目的环境变量不必齐备。凭证不经
-    Jinja2 / Parsable（凭证口径见包 docstring）。内部 API，不属稳定契约。
-    """
+    """递归对字符串值（含嵌套 dict / list）做 ``{{env.VAR}}`` 全局替换；缺失替换为空串并告警。"""
+    if isinstance(value, dict):
+        return {k: _substitute_env(v, entry=entry) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_substitute_env(v, entry=entry) for v in value]
     if not isinstance(value, str):
         return value
 

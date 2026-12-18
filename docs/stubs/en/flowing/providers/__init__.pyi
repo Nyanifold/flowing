@@ -3,10 +3,12 @@
 .. rubric:: Overview
 
 This package contains the Provider-side contracts: the :class:`Provider`
-abstract base and the built-in adapter hierarchy (the three format families
+abstract base and the built-in adapter hierarchy (the five format families
 in :mod:`flowing.providers.openai_completions`,
-:mod:`flowing.providers.openai_responses`, and
-:mod:`flowing.providers.anthropic_messages`); the results of a call
+:mod:`flowing.providers.openai_responses`,
+:mod:`flowing.providers.anthropic_messages`,
+:mod:`flowing.providers.google_genai`, and
+:mod:`flowing.providers.bedrock_converse`); the results of a call
 (:class:`ProviderResponse`, :class:`ProviderDelta`, and the per-call token
 record :class:`Usage`); entry configuration (:class:`ProviderConfig`);
 machine-readable field descriptions (:class:`ProviderConfigField`) and
@@ -141,9 +143,10 @@ each underlying failure. ``generate()`` does not catch errors as a fallback.
   ``InvalidRequestError``, ``ContentPolicyError``, and
   ``RequestTooLargeError`` (an HTTP 413 byte-size limit; stripping media and
   resending is the handler's responsibility). ``QuotaExhaustedError`` means
-  that a quota or balance is exhausted and is distinct from transient
-  ``RateLimitedError``. The three built-in format families classify every
-  HTTP 429 as ``RateLimitedError`` and do not distinguish exhausted quota.
+  that a quota or balance is exhausted (HTTP 402 or explicit billing/credit
+  error codes and messages) and is distinct from transient
+  ``RateLimitedError``; all five built-in format families classify it via
+  ``is_quota_exhausted_error()``.
 - ``ContextLengthError`` means the token limit was exceeded. It is also
   dispatched through ``on_provider_error``. Resending the same context will
   reproduce the failure, so the default ``use_retry()`` policy does not retry

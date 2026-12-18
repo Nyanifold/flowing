@@ -57,3 +57,4 @@ class DeepSeekAnthropicProvider(AnthropicMessagesProvider):
 
     name: ClassVar[str] = "deepseek-anthropic"
     default_base_url: ClassVar[str | None] = "https://api.deepseek.com/anthropic"
+    allow_unsigned_thinking: ClassVar[bool] = True

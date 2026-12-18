@@ -71,4 +71,5 @@ class KimiCodingProvider(OpenAICompletionsProvider):
     """
 
     name: ClassVar[str] = "kimi-coding"
+    oauth_flow_id: ClassVar[str] = "kimi-coding"
     default_base_url: ClassVar[str | None] = "https://api.kimi.com/coding/v1"

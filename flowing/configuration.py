@@ -394,7 +394,7 @@ def _write_snapshot(
         open_fd, temp_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         temp_path = Path(temp_name)
-        mode = 0o600 if old_mode is None else old_mode
+        mode = 0o600 if (old_mode is None or resource == "providers") else old_mode
         if hasattr(os, "fchmod"):
             os.fchmod(open_fd, mode)
         else:

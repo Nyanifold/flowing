@@ -167,7 +167,10 @@ comment out `set_model_tags()` and put `model-tags.yaml` in the user-level direc
 
 For the first Provider setup, run `flowing-config providers add` and press Enter at
 the path prompt to use the default user-level `providers.yaml`. Its location can also
-be selected with `FLOWING_CONFIG_HOME` or `FLOWING_PROVIDERS_PATH`. Runtime then loads
+be selected with `FLOWING_CONFIG_HOME` or `FLOWING_PROVIDERS_PATH`. For adapters that
+support OAuth subscription sign-in (such as `anthropic`, `openai-codex`, or
+`github-copilot`), you can choose OAuth in `providers add` or run
+`flowing-config providers login <slot>` later. Runtime then loads
 the shared configuration automatically; later tutorials can reference an existing
 Provider entry from `models.yaml` without adding that entry again or calling
 `set_providers()`.

@@ -502,6 +502,8 @@ class ThinkingBlock(ContentBlock):
     """多轮回放原样带回的 opaque 数据（Anthropic 签名 / 加密 item JSON）；
     无此机制时为 ``None``。
     """
+    redacted: bool = False
+    """是否为脱敏思考块（如 Anthropic ``redacted_thinking`` / Bedrock ``redactedContent``）。"""
 
 
 @dataclass(kw_only=True)
@@ -562,6 +564,8 @@ class ToolCallBlock(ContentBlock):
     args: dict[str, Any]
     """LLM 填写的参数字典（原始、未合并）。
     """
+    thought_signature: str | None = None
+    """工具调用附带的思考签名（如 Gemini ``thoughtSignature`` / OpenRouter ``extra_content.google.thought_signature``）。"""
 
 
 @dataclass(kw_only=True)
@@ -1042,7 +1046,7 @@ def to_record(msg: Message) -> dict:
         "tags": list(msg.tags),
         "priority": int(msg.priority),
         "timestamp": msg.timestamp.isoformat(),
-        # 鸭子类型读取七字段 + raw，不 import providers
+        # 鸭子类型读取七字段 + raw（+ 可选 cost），不 import providers
         "usage": None if msg.usage is None else {
             "input": msg.usage.input,
             "fresh_input": msg.usage.fresh_input,
@@ -1052,6 +1056,8 @@ def to_record(msg: Message) -> dict:
             "reasoning": msg.usage.reasoning,
             "total_tokens": msg.usage.total_tokens,
             "raw": dict(msg.usage.raw),
+            **({"cost": msg.usage.cost}
+               if getattr(msg.usage, "cost", None) is not None else {}),
         },
     }
 

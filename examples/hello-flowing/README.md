@@ -42,8 +42,10 @@ $ uv run flowing-config providers add
 # Press Enter at the configuration path prompt to use the Runtime default.
 Provider entry name (identity): openrouter
 Provider adapter: openrouter
+Select authentication method [1/2, default 1]: [Enter]
+API key (api_key; optional; leave blank to skip): env.OPENROUTER_API_KEY
 API endpoint (base_url; leave blank to use 'https://openrouter.ai/api/v1'): [Enter]
-API key (api_key; leave blank to skip): env.OPENROUTER_API_KEY
+# Press Enter to skip optional OpenRouter metadata prompts (http_referer, app_title, app_categories).
 ```
 
 This creates a Provider entry named `openrouter` in the shared `providers.yaml`. By default, Flowing looks for shared configuration under `~/.flowing`; `FLOWING_CONFIG_HOME` can select another directory. The `env.OPENROUTER_API_KEY` input stores an environment-variable reference rather than embedding your credential in this example.

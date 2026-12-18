@@ -26,7 +26,15 @@ from flowing.configuration import (
     resolve_providers_path,
 )
 from flowing.parsable import LITERAL, Parsable
-from flowing.providers import ModelConfigField, ProviderConfigField, provider_adapters
+from flowing.providers import (
+    ModelConfigField,
+    OAuthCredential,
+    ProviderConfigField,
+    default_slot_store,
+    get_oauth_flow,
+    provider_adapters,
+)
+from flowing.providers._oauth import _validate_slot_name, generate_pkce
 
 
 _ENV_SHORT_RE = re.compile(r"env\.([A-Za-z_][A-Za-z0-9_]*)\Z")
@@ -35,7 +43,14 @@ _SECRET_KEY_RE = re.compile(r"(?:api[_-]?key|token|secret|password|credential)",
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构建独立于 ``flowing`` Runtime 子命令集的参数解析器。"""
+    """构建独立于 ``flowing`` Runtime 子命令集的参数解析器。
+
+    暴露 ``providers``（``add`` / ``list`` / ``delete`` / ``login`` /
+    ``logout``）与 ``models``（``add`` / ``list`` / ``delete``）两组命令：
+    ``providers add`` 对支持 OAuth 的适配器提供 API key / OAuth 双模式选择并
+    在缺少槽位凭证时直接引导登录；``providers list`` 对明文密钥中间打码；
+    ``models add`` 优先提示适配器推荐参数（如 ``reasoning_effort``）。
+    """
     parser = argparse.ArgumentParser(
         prog="flowing-config",
         description="Manage Flowing configuration from the command line.",
@@ -55,20 +70,55 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"Manage {entry_name}",
         )
         operations = resource_parser.add_subparsers(dest="operation", required=True)
-        for operation, help_text in (
+        op_specs = [
             ("add", f"Interactively add a {description} entry"),
             ("list", f"List {description} entries"),
             ("delete", f"Interactively delete a {description} entry"),
-        ):
+        ]
+        if resource == "providers":
+            op_specs.extend([
+                ("login", "Interactively sign in / store OAuth credentials for a Provider entry"),
+                ("logout", "Delete stored OAuth credentials for a Provider entry"),
+            ])
+        for operation, help_text in op_specs:
             command = operations.add_parser(operation, help=help_text)
-            command.add_argument(
-                "path",
-                nargs="?",
-                help=(
-                    f"{entry_name} file or its directory; when omitted, the Runtime "
-                    "configuration path is used after prompting"
-                ),
-            )
+            if resource == "providers" and operation in ("login", "logout"):
+                command.add_argument(
+                    "slot",
+                    nargs="?",
+                    help=(
+                        "OAuth credential slot name (or Provider entry name); "
+                        "omit to select interactively from providers.yaml"
+                    ),
+                )
+                command.add_argument(
+                    "-p",
+                    "--path",
+                    dest="path",
+                    default=None,
+                    help=(
+                        f"{entry_name} file or its directory; when omitted, the Runtime "
+                        "configuration path is used"
+                    ),
+                )
+                if operation == "login":
+                    command.add_argument(
+                        "--flow",
+                        default=None,
+                        help=(
+                            "OAuth flow ID (e.g. kimi-coding, anthropic, openai-codex, "
+                            "github-copilot, openrouter) when slot is not in providers.yaml"
+                        ),
+                    )
+            else:
+                command.add_argument(
+                    "path",
+                    nargs="?",
+                    help=(
+                        f"{entry_name} file or its directory; when omitted, the Runtime "
+                        "configuration path is used after prompting"
+                    ),
+                )
     return parser
 
 
@@ -78,6 +128,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.resource == "providers":
+            if args.operation == "login":
+                path = resolve_providers_path(args.path)
+                return _login_provider(path, slot_arg=args.slot, flow_arg=args.flow)
+            if args.operation == "logout":
+                path = resolve_providers_path(args.path)
+                return _logout_provider(path, slot_arg=args.slot)
             path = _choose_path(args.path)
             if args.operation == "add":
                 return _add_provider(path)
@@ -131,7 +187,24 @@ def _add_provider(path) -> int:
     entry_name = _prompt_entry_name(snapshot.data)
     adapter_name, adapter_cls = _prompt_adapter()
     values: dict[str, Any] = {"adapter": adapter_name}
+
+    oauth_flow_id = getattr(adapter_cls, "oauth_flow_id", None)
+    oauth_flow = get_oauth_flow(oauth_flow_id) if isinstance(oauth_flow_id, str) else None
+    use_oauth = False
+    if oauth_flow is not None:
+        default_choice = "2" if adapter_name == "openai-codex" else "1"
+        use_oauth = _prompt_auth_mode(adapter_name, default_choice=default_choice)
+
+    if use_oauth and oauth_flow is not None:
+        slot = _prompt_oauth_slot(entry_name)
+        auth_obj: dict[str, Any] = {"type": "oauth", "slot": slot}
+        if oauth_flow_id != adapter_name:
+            auth_obj["flow"] = oauth_flow_id
+        values["auth"] = auth_obj
+
     for config_field in adapter_cls.config_fields_for():
+        if use_oauth and config_field.name == "api_key":
+            continue
         should_write, value = _prompt_field(config_field, adapter_cls)
         if should_write:
             values[config_field.name] = value
@@ -146,6 +219,222 @@ def _add_provider(path) -> int:
         f"Wrote Provider entry '{entry_name}' to {path}. "
         "Changes apply to newly constructed Runtime instances."
     )
+    if use_oauth:
+        slot = values["auth"]["slot"]
+        flow_id = values["auth"].get("flow") or adapter_name
+        existing_cred = default_slot_store().read(slot)
+        if existing_cred is None:
+            print(
+                f"No stored OAuth credentials found for slot '{slot}'. "
+                "Starting login (leave Access token blank to skip)..."
+            )
+            if not _run_oauth_login(entry_name, slot, flow_id):
+                print(
+                    f"Skipped login. Run 'flowing-config providers login {slot}' "
+                    "later to sign in."
+                )
+        elif existing_cred.provider and existing_cred.provider != flow_id:
+            print(
+                f"Warning: slot '{slot}' holds credentials for provider "
+                f"'{existing_cred.provider}', not '{flow_id}'. "
+                "Not reusing mismatched credentials; starting login (leave Access token blank to skip)..."
+            )
+            if not _run_oauth_login(entry_name, slot, flow_id):
+                print(
+                    f"Skipped login. Update auth.slot or run 'flowing-config providers login {slot}' "
+                    "before using this entry."
+                )
+        else:
+            print(
+                f"Reusing existing OAuth credentials in slot '{slot}' "
+                f"(token={_mask_secret(existing_cred.access)})."
+            )
+    return 0
+
+
+def _prompt_auth_mode(adapter_name: str, *, default_choice: str = "1") -> bool:
+    print(f"Adapter '{adapter_name}' supports both API key and OAuth subscription login:")
+    print("  1. API key")
+    print("  2. OAuth subscription login")
+    while True:
+        raw = input(f"Select authentication method [1/2, default {default_choice}]: ").strip().lower()
+        if not raw:
+            raw = default_choice
+        if raw in {"1", "api", "api_key", "key"}:
+            return False
+        if raw in {"2", "oauth", "subscription"}:
+            return True
+        print("Enter 1 for API key or 2 for OAuth subscription login.")
+
+
+def _prompt_oauth_slot(default_slot: str) -> str:
+    while True:
+        raw = input(f"OAuth credential slot name [{default_slot}]: ").strip()
+        candidate = raw or default_slot
+        try:
+            return _validate_slot_name(candidate)
+        except ValueError:
+            print("Invalid slot name (use letters, digits, '.', '_', '-'). Try again.")
+
+
+def _find_oauth_entries(snapshot) -> list[tuple[str, str, str]]:
+    oauth_entries: list[tuple[str, str, str]] = []
+    for entry_name, raw_fields in snapshot.data.items():
+        if not isinstance(raw_fields, Mapping):
+            continue
+        auth_cfg = raw_fields.get("auth")
+        if isinstance(auth_cfg, Mapping) and auth_cfg.get("type") == "oauth":
+            slot = str(auth_cfg.get("slot") or "")
+            flow_id = str(auth_cfg.get("flow") or raw_fields.get("adapter") or "")
+            if slot:
+                oauth_entries.append((str(entry_name), slot, flow_id))
+    return oauth_entries
+
+
+def _select_oauth_entry(snapshot) -> tuple[str, str, str] | None:
+    oauth_entries = _find_oauth_entries(snapshot)
+    if not oauth_entries:
+        print("No OAuth Provider entries are configured.")
+        return None
+    for idx, (entry_name, slot, flow_id) in enumerate(oauth_entries, start=1):
+        status = "configured" if default_slot_store().read(slot) is not None else "missing"
+        print(f"  {idx}. {entry_name} (flow={flow_id}, slot={slot}, {status})")
+    while True:
+        sel = input("Select an OAuth entry number (press Enter to cancel): ").strip()
+        if not sel:
+            return None
+        try:
+            idx = int(sel)
+        except ValueError:
+            print("Enter a number from the list.")
+            continue
+        if 1 <= idx <= len(oauth_entries):
+            return oauth_entries[idx - 1]
+        print("Number out of range. Try again.")
+
+
+def _resolve_oauth_target(
+    snapshot,
+    *,
+    slot_arg: str | None,
+    flow_arg: str | None = None,
+    require_flow: bool = True,
+) -> tuple[str, str, str] | None:
+    if slot_arg is None:
+        return _select_oauth_entry(snapshot)
+
+    for entry_name, slot, flow_id in _find_oauth_entries(snapshot):
+        if slot_arg in (slot, entry_name):
+            if flow_arg and flow_id and flow_arg != flow_id:
+                raise ProviderConfigFileError(
+                    f"Provider entry {entry_name!r} uses OAuth flow {flow_id!r}, "
+                    f"cannot override with {flow_arg!r}"
+                )
+            return entry_name, slot, flow_arg or flow_id
+
+    try:
+        slot = _validate_slot_name(slot_arg)
+    except ValueError as exc:
+        raise ProviderConfigFileError(str(exc)) from None
+
+    if not require_flow:
+        return slot, slot, flow_arg or ""
+
+    flow_id = flow_arg
+    if not flow_id:
+        flow_id = input(
+            f"OAuth flow ID for slot '{slot}' "
+            "(e.g. kimi-coding, anthropic, openai-codex, github-copilot, openrouter): "
+        ).strip()
+        if not flow_id:
+            print("Login cancelled.")
+            return None
+    return slot, slot, flow_id
+
+
+def _run_oauth_login(entry_name: str, slot: str, flow_id: str) -> bool:
+    flow = get_oauth_flow(flow_id)
+    if flow is None:
+        raise ProviderConfigFileError(f"No OAuth flow registered for {flow_id!r}")
+
+    try:
+        import secrets as _secrets
+
+        verifier, challenge = generate_pkce()
+        if flow_id == "anthropic":
+            redirect_uri = "https://platform.claude.com/oauth/code/callback"
+            state = verifier
+        elif flow_id == "openai-codex":
+            redirect_uri = "http://localhost:1455/auth/callback"
+            state = _secrets.token_urlsafe(16)
+        elif flow_id == "openrouter":
+            redirect_uri = f"http://127.0.0.1/oauth/callback/{_secrets.token_hex(8)}"
+            state = ""
+        else:
+            redirect_uri = "http://127.0.0.1:53692/callback"
+            state = _secrets.token_urlsafe(16)
+        url = flow.build_authorize_url(
+            redirect_uri=redirect_uri,
+            state=state,
+            code_challenge=challenge,
+        )
+        print(f"\nAuthorize URL for '{entry_name}':\n  {url}\n")
+    except NotImplementedError:
+        print(f"\nProvider '{entry_name}' ({flow_id}) uses Device Code / token sign-in.")
+
+    access = input("Access token (leave blank to cancel): ").strip()
+    if not access:
+        return False
+    refresh = input("Refresh token (optional; press Enter to skip): ").strip()
+    expires_raw = input("Expires in seconds (optional; press Enter for none): ").strip()
+    expires_at = 0.0
+    if expires_raw:
+        import time
+        try:
+            expires_at = time.time() + float(expires_raw)
+        except ValueError:
+            raise ProviderConfigFileError("Invalid expires_in value") from None
+
+    cred = OAuthCredential(
+        provider=flow_id,
+        access=access,
+        refresh=refresh,
+        expires_at=expires_at,
+    )
+    saved = default_slot_store().write(slot, cred)
+    print(
+        f"Saved OAuth credentials for '{entry_name}' "
+        f"(token={_mask_secret(cred.access)}) to {saved} (mode 0600)."
+    )
+    return True
+
+
+def _login_provider(
+    path,
+    *,
+    slot_arg: str | None = None,
+    flow_arg: str | None = None,
+) -> int:
+    snapshot = read_providers(path)
+    selected = _resolve_oauth_target(
+        snapshot, slot_arg=slot_arg, flow_arg=flow_arg, require_flow=True
+    )
+    if selected is None:
+        return 0
+    entry_name, slot, flow_id = selected
+    if not _run_oauth_login(entry_name, slot, flow_id):
+        print("Login cancelled.")
+    return 0
+
+
+def _logout_provider(path, *, slot_arg: str | None = None) -> int:
+    snapshot = read_providers(path)
+    selected = _resolve_oauth_target(snapshot, slot_arg=slot_arg, require_flow=False)
+    if selected is None:
+        return 0
+    entry_name, slot, _ = selected
+    default_slot_store().delete(slot)
+    print(f"Deleted stored OAuth credentials for '{entry_name}' (slot '{slot}').")
     return 0
 
 
@@ -166,7 +455,6 @@ def _add_model(path: Path) -> int:
         "model": model_name,
     }
     for name, prompt in (
-        ("thinking_budget", "Thinking budget in tokens"),
         ("context_window", "Context window in tokens"),
         ("max_output_tokens", "Maximum output tokens"),
     ):
@@ -179,7 +467,9 @@ def _add_model(path: Path) -> int:
             fields[name] = value
 
     adapter_cls = _adapter_class_for(provider_name, provider_map)
-    model_fields = adapter_cls.model_fields_for(model_name) if adapter_cls else ()
+    raw_model_fields = adapter_cls.model_fields_for(model_name) if adapter_cls else ()
+    # 交互式展示时把通用兜底字段 extra_body 排到末尾，确保厂商首选参数（如 reasoning_effort）优先提示
+    model_fields = tuple(sorted(raw_model_fields, key=lambda f: 1 if f.name == "extra_body" else 0))
     if adapter_cls is None:
         print(
             "No registered adapter metadata is available for this Provider entry; "
@@ -200,6 +490,17 @@ def _add_model(path: Path) -> int:
                 fields[model_field.name] = value
     elif adapter_cls is not None:
         print(f"No adapter parameter suggestions are declared for model '{model_name}'.")
+
+    # 仅对消费 thinking_budget 的协议（如 Anthropic/Google/Bedrock 旧版预算模式）或未知 adapter
+    # 在首选参数（如 reasoning_effort）之后提示传统 thinking_budget
+    if adapter_cls is None or "thinking_budget" in getattr(adapter_cls, "known_model_fields", ()):
+        should_write, value = _prompt_model_value(
+            "thinking_budget",
+            "Legacy thinking budget in tokens (prefer reasoning_effort for newer models)",
+            _parse_integer_or_parsable,
+        )
+        if should_write:
+            fields["thinking_budget"] = value
 
     _prompt_extra_model_fields(fields)
     add_model_entry(
@@ -354,7 +655,7 @@ def _display_model_value(
         model_field.sensitive if model_field is not None else False
     )
     if sensitive:
-        return "<empty>" if value in (None, "") else "********"
+        return _mask_secret(value)
     if isinstance(value, str):
         return repr(value) if "\n" in value or "\r" in value else value
     return _summarize(value)
@@ -415,7 +716,7 @@ def _prompt_entry_name(data: Mapping[str, Any], noun: str = "Provider") -> str:
 
 
 def _prompt_adapter() -> tuple[str, type]:
-    adapters = provider_adapters()
+    adapters = sorted(provider_adapters(), key=lambda item: item[0])
     by_name = dict(adapters)
     if not adapters:
         raise ProviderConfigFileError("No Provider adapters are registered.")
@@ -515,11 +816,30 @@ def _list_providers(path) -> int:
     return 0
 
 
+def _mask_secret(value: Any) -> str:
+    """对敏感密钥 / 令牌做中间打码（保留首尾少量字符便于核对身份，避免泄露完整密钥）。"""
+    if value in (None, ""):
+        return "<empty>"
+    if not isinstance(value, str):
+        return "********"
+    if len(value) >= 12:
+        return f"{value[:4]}...{value[-4:]}"
+    if len(value) >= 6:
+        return f"{value[:2]}...{value[-2:]}"
+    return "****"
+
+
 def _display_config_value(
     name: str,
     value: Any,
     config_field: ProviderConfigField | None,
 ) -> str:
+    if name == "auth" and isinstance(value, Mapping) and value.get("type") == "oauth":
+        slot = str(value.get("slot") or "")
+        cred = default_slot_store().read(slot) if slot else None
+        if cred is not None:
+            return f"oauth (slot={slot}, credentials=configured, token={_mask_secret(cred.access)})"
+        return f"oauth (slot={slot or '<missing>'}, credentials=missing)"
     if isinstance(value, str) and _ENV_TEMPLATE_RE.fullmatch(value):
         return value
     sensitive = (
@@ -528,7 +848,7 @@ def _display_config_value(
         else bool(_SECRET_KEY_RE.search(name))
     )
     if sensitive:
-        return "<empty>" if value in (None, "") else "********"
+        return _mask_secret(value)
     if config_field is None:
         return _summarize(value)
     if isinstance(value, str):

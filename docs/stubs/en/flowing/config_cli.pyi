@@ -7,11 +7,14 @@ from collections.abc import Sequence
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser, independent of the ``flowing`` Runtime subcommand set.
 
-    The parser exposes two resources, ``providers`` and ``models``, each with
-    ``add``, ``list``, and ``delete`` operations. Every operation accepts an
-    optional positional ``path`` naming the configuration file or its
-    directory; when omitted, the Runtime configuration path is used after
-    prompting.
+    The parser exposes two resources: ``providers`` (``add``, ``list``,
+    ``delete``, ``login``, and ``logout``) and ``models`` (``add``, ``list``,
+    and ``delete``). ``add``, ``list``, and ``delete`` accept an optional
+    positional ``path`` naming the configuration file or its directory (when
+    omitted, the Runtime configuration path is used after prompting).
+    ``providers login`` and ``providers logout`` accept an optional ``slot``
+    name (or Provider entry name) plus ``-p/--path`` (and ``--flow`` for
+    ``login``).
     """
     ...
 

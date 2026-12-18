@@ -5,7 +5,9 @@
 本包承载 Provider 侧的全部契约：抽象基类 :class:`Provider` 及内置
 adapter 继承树（:mod:`flowing.providers.openai_completions` /
 :mod:`flowing.providers.openai_responses` /
-:mod:`flowing.providers.anthropic_messages` 三个格式家族）、调用产物
+:mod:`flowing.providers.anthropic_messages` /
+:mod:`flowing.providers.google_genai` /
+:mod:`flowing.providers.bedrock_converse` 五个格式家族）、调用产物
 :class:`ProviderResponse` / :class:`ProviderDelta` / 一次调用的 token
 :class:`flowing.providers.Usage`、条目配置 :class:`ProviderConfig`、配置字段说明
 :class:`ProviderConfigField` / 模型参数说明 :class:`ModelConfigField`、adapter 注册装饰器
@@ -121,9 +123,10 @@ adapter 必须把底层错误归类为 :mod:`flowing.errors` 中的明确类型�
   决定。
 - 不可重试类：``AuthenticationError`` / ``InvalidRequestError`` /
   ``ContentPolicyError`` / ``RequestTooLargeError`` （413 字节超限；
-  媒体剥离后重发属 handler 职责）/ ``QuotaExhaustedError`` （429 配额
-  耗尽，与瞬时限流的 ``RateLimitedError`` 对偶——内置三个格式家族对
-  429 一律归类为 ``RateLimitedError``，不区分配额耗尽）。
+  媒体剥离后重发属 handler 职责）/ ``QuotaExhaustedError`` （402 或
+  含明确余额/计费耗尽错误码与短语的 400/429，与瞬时限流的
+  ``RateLimitedError`` 对偶——内置五个格式家族均通过
+  ``is_quota_exhausted_error()`` 区分）。
 - ``ContextLengthError``：token 超限；同样经 ``on_provider_error``
   分发——原样重发必然重现，默认策略（``use_retry``）不重试；压缩历史 /
   换大窗模型属 handler 职责。
@@ -191,21 +194,76 @@ API key 等凭证只存在于 :class:`ProviderConfig` 与 Provider 实例内部�
         ``provider_registry`` （懒创建候选清单）的宿主。
 """
 
+from flowing.providers._oauth import (
+    CredentialSlotStore,
+    OAuthCredential,
+    OAuthFlow,
+    ResolvedAuth,
+    default_slot_store,
+    get_oauth_flow,
+    register_oauth_flow,
+)
 from flowing.providers.anthropic import AnthropicProvider
 from flowing.providers.anthropic_messages import AnthropicMessagesProvider
+from flowing.providers.azure import (
+    AzureOpenAICompletionsProvider,
+    AzureOpenAIProvider,
+)
 from flowing.providers.bedrock import BedrockProvider
+from flowing.providers.bedrock_converse import BedrockConverseProvider
+from flowing.providers.coding_plans import (
+    MiniMaxCNProvider,
+    MiniMaxProvider,
+    OpenCodeAnthropicProvider,
+    OpenCodeProvider,
+    QwenTokenPlanCNProvider,
+    QwenTokenPlanIndividualCNProvider,
+    QwenTokenPlanIndividualProvider,
+    QwenTokenPlanProvider,
+    XiaomiProvider,
+    XiaomiTokenPlanAMSProvider,
+    XiaomiTokenPlanCNProvider,
+    XiaomiTokenPlanSGPProvider,
+    ZaiCodingCNProvider,
+    ZaiProvider,
+)
 from flowing.providers.deepseek import DeepSeekProvider
 from flowing.providers.deepseek_anthropic import DeepSeekAnthropicProvider
 from flowing.providers.deepseek_responses import DeepSeekResponsesProvider
+from flowing.providers.gateways import (
+    CloudflareAIGatewayAnthropicProvider,
+    CloudflareAIGatewayProvider,
+    CloudflareWorkersAIProvider,
+    VercelAIGatewayProvider,
+)
+from flowing.providers.github_copilot import (
+    GitHubCopilotAnthropicProvider,
+    GitHubCopilotProvider,
+    GitHubCopilotResponsesProvider,
+)
+from flowing.providers.google_genai import (
+    GoogleGenAIProvider,
+    GoogleProvider,
+    GoogleVertexProvider,
+)
 from flowing.providers.groq import GroqProvider
 from flowing.providers.kimi_coding import KimiCodingProvider
 from flowing.providers.kimi_coding_anthropic import KimiCodingAnthropicProvider
+from flowing.providers.mistral import MistralProvider
 from flowing.providers.moonshot import MoonshotProvider
 from flowing.providers.moonshot_anthropic import MoonshotAnthropicProvider
 from flowing.providers.moonshot_responses import MoonshotResponsesProvider
+from flowing.providers.openai import (
+    OpenAICodexProvider,
+    OpenAIProvider,
+    OpenAIResponsesOfficialProvider,
+)
 from flowing.providers.openai_completions import OpenAICompletionsProvider
 from flowing.providers.openai_responses import OpenAIResponsesProvider
-from flowing.providers.openrouter import OpenRouterProvider
+from flowing.providers.openrouter import (
+    OpenRouterAnthropicProvider,
+    OpenRouterProvider,
+)
 from flowing.providers.provider import (
     FakeProvider,
     ModelConfigField,
@@ -220,17 +278,70 @@ from flowing.providers.provider import (
     provider_adapters,
     register_provider,
 )
+from flowing.providers.vendors import (
+    AntLingProvider,
+    BasetenProvider,
+    CerebrasProvider,
+    FireworksAnthropicProvider,
+    FireworksProvider,
+    HuggingFaceProvider,
+    MetaProvider,
+    MoonshotGlobalProvider,
+    NvidiaProvider,
+    TogetherProvider,
+    XAIProvider,
+)
 
 __all__ = [
     "AnthropicMessagesProvider",
     "AnthropicProvider",
+    "AntLingProvider",
+    "AzureOpenAICompletionsProvider",
+    "AzureOpenAIProvider",
+    "BasetenProvider",
+    "BedrockConverseProvider",
     "BedrockProvider",
+    "CerebrasProvider",
+    "CloudflareAIGatewayAnthropicProvider",
+    "CloudflareAIGatewayProvider",
+    "CloudflareWorkersAIProvider",
+    "CredentialSlotStore",
+    "DeepSeekAnthropicProvider",
     "DeepSeekProvider",
+    "DeepSeekResponsesProvider",
     "FakeProvider",
+    "FireworksAnthropicProvider",
+    "FireworksProvider",
+    "GitHubCopilotAnthropicProvider",
+    "GitHubCopilotProvider",
+    "GitHubCopilotResponsesProvider",
+    "GoogleGenAIProvider",
+    "GoogleProvider",
+    "GoogleVertexProvider",
     "GroqProvider",
+    "HuggingFaceProvider",
+    "KimiCodingAnthropicProvider",
+    "KimiCodingProvider",
+    "MetaProvider",
+    "MiniMaxCNProvider",
+    "MiniMaxProvider",
+    "MistralProvider",
     "ModelConfigField",
+    "MoonshotAnthropicProvider",
+    "MoonshotGlobalProvider",
     "MoonshotProvider",
+    "MoonshotResponsesProvider",
+    "NvidiaProvider",
+    "OAuthCredential",
+    "OAuthFlow",
+    "OpenAICodexProvider",
     "OpenAICompletionsProvider",
+    "OpenAIProvider",
+    "OpenAIResponsesOfficialProvider",
+    "OpenAIResponsesProvider",
+    "OpenCodeAnthropicProvider",
+    "OpenCodeProvider",
+    "OpenRouterAnthropicProvider",
     "OpenRouterProvider",
     "Provider",
     "ProviderConfig",
@@ -238,8 +349,25 @@ __all__ = [
     "ProviderDelta",
     "ProviderRegistry",
     "ProviderResponse",
+    "QwenTokenPlanCNProvider",
+    "QwenTokenPlanIndividualCNProvider",
+    "QwenTokenPlanIndividualProvider",
+    "QwenTokenPlanProvider",
+    "ResolvedAuth",
+    "TogetherProvider",
     "Usage",
+    "VercelAIGatewayProvider",
+    "XAIProvider",
+    "XiaomiProvider",
+    "XiaomiTokenPlanAMSProvider",
+    "XiaomiTokenPlanCNProvider",
+    "XiaomiTokenPlanSGPProvider",
+    "ZaiCodingCNProvider",
+    "ZaiProvider",
+    "default_slot_store",
+    "get_oauth_flow",
     "load_provider_candidates",
     "provider_adapters",
+    "register_oauth_flow",
     "register_provider",
 ]

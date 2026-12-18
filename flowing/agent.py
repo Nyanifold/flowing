@@ -799,6 +799,7 @@ def build_turn_result(turn: TurnContext, agent: "Agent", *,
     # 非空 -> 七字段逐字段求和，raw 不聚合
     token_usage: Usage | None = None
     if turn.usages:
+        costs = [u.cost for u in turn.usages if u.cost is not None]
         token_usage = Usage(
             input=sum(u.input for u in turn.usages),
             fresh_input=sum(u.fresh_input for u in turn.usages),
@@ -808,6 +809,7 @@ def build_turn_result(turn: TurnContext, agent: "Agent", *,
             reasoning=sum(u.reasoning for u in turn.usages),
             total_tokens=sum(u.total_tokens for u in turn.usages),
             raw={},
+            cost=sum(costs) if costs else None,
         )
     # finish_reason：取消 / 拦截 / 异常结局填对应字面量；
     # 自然完成填末次 provider_gen 响应的 stop_reason（调用点显式传入）；
@@ -2660,6 +2662,7 @@ class Agent:
                 accumulated: dict[int, ContentBlock] = {}
                 final_usage: Usage | None = None
                 final_provider_data: dict[str, Any] = {}
+                final_model: str = ""
                 interrupted = False
                 resp_id = self._next_message_id()   # agent 预铸本 assistant 消息 id：先于流式，逐 delta 携带
                 agen = provider.generate_stream(context, model)
@@ -2701,6 +2704,8 @@ class Agent:
                             final_usage = delta.usage   # 仅末帧携带
                         if delta.provider_data is not None:
                             final_provider_data = delta.provider_data   # 仅末帧携带
+                        if delta.model:
+                            final_model = delta.model
                         await self.hooks.on_provider_delta.dispatch(self, delta)   # 纯观察，返回值丢弃不回写
                 finally:
                     aclose = getattr(agen, "aclose", None)
@@ -2720,7 +2725,7 @@ class Agent:
                         isinstance(b, ToolCallBlock)
                         for b in message.content),
                     cancelled=interrupted,
-                    model=model.model if isinstance(model.model, str) else "",
+                    model=final_model or (model.model if isinstance(model.model, str) else ""),
                     provider_data=final_provider_data,   # 末帧 stop_reason 通道
                 )
         finally:

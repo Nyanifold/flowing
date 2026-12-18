@@ -55,9 +55,19 @@ from flowing.errors import (
     NetworkError,
     ProviderError,
     ProviderTimeoutError,
+    QuotaExhaustedError,
     RateLimitedError,
     RequestTooLargeError,
     ServerError,
+)
+from flowing.providers._http import (
+    extract_error_message,
+    is_content_policy_error,
+    is_context_length_error,
+    is_quota_exhausted_error,
+    merge_config_headers,
+    parse_retry_after,
+    resolve_timeout,
 )
 from flowing.message import (
     ImageBlock,
@@ -185,6 +195,8 @@ class OpenAICompletionsProvider(Provider):
     """配置工具可展示的 OpenAI 兼容扩展请求体字段。"""
     default_base_url: ClassVar[str | None] = None
     """子类覆写：厂商官方端点；条目配 ``base_url`` 时以条目为准（代理场景）。"""
+    supports_stream_options: ClassVar[bool] = True
+    """子类可设为 ``False``（如 Mistral）以抑制 ``stream_options`` 字段。"""
     config_fields: ClassVar[tuple[ProviderConfigField, ...]] = (
         ProviderConfigField(
             name="base_url",
@@ -206,39 +218,44 @@ class OpenAICompletionsProvider(Provider):
 
         行为边界：非 2xx → :class:`_HttpResponseError` （归类在调用方）；
         超时 → :class:`ProviderTimeoutError`；传输层失败 →
-        :class:`NetworkError`。每次调用新建 ``httpx.AsyncClient``，
-        不跨请求复用连接池。
+        :class:`NetworkError`。OAuth 条目首次遇 401 时触发单次强制刷新重试。
         """
         import httpx
 
-        base_url = self.config.get("base_url") or self.default_base_url
-        if not base_url:
-            raise FlowingError(
-                f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
-        headers = {"Content-Type": "application/json"}
-        credential = self.get_credential()   # 每次发起请求前读取（凭证唯一入口）
-        if credential:
-            headers["Authorization"] = f"Bearer {credential}"
-        headers.update(self._additional_headers())
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-                resp = await client.post(
-                    f"{str(base_url).rstrip('/')}{path}", json=body, headers=headers)
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
-        except ssl.SSLError as exc:
-            # httpcore/anyio 某些 TLS 错误不会包装成 httpx.TransportError；
-            # 仍属于响应未完成的网络层故障，应归一为可重试的 NetworkError。
-            raise NetworkError(f"provider network failure: {exc}") from exc
-        except httpx.TransportError as exc:
-            raise NetworkError(f"provider network failure: {exc}") from exc
-        if resp.status_code >= 400:
+        for attempt in range(2):
+            auth = await self.resolve_auth(force_refresh=(attempt == 1))
+            base_url = auth.base_url or self.config.get("base_url") or self.default_base_url
+            if not base_url:
+                raise FlowingError(
+                    f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
+            headers = {"Content-Type": "application/json"}
+            if auth.api_key:
+                headers["Authorization"] = f"Bearer {auth.api_key}"
+            headers.update(auth.headers)
+            headers.update(self._additional_headers())
+            merge_config_headers(headers, self.config)
             try:
-                err_body: Any = resp.json()
-            except Exception:
-                err_body = resp.text
-            raise _HttpResponseError(resp.status_code, err_body, dict(resp.headers))
-        return resp.json()
+                async with httpx.AsyncClient(timeout=resolve_timeout(self.config)) as client:
+                    resp = await client.post(
+                        f"{str(base_url).rstrip('/')}{path}", json=body, headers=headers)
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
+            except ssl.SSLError as exc:
+                # httpcore/anyio 某些 TLS 错误不会包装成 httpx.TransportError；
+                # 仍属于响应未完成的网络层故障，应归一为可重试的 NetworkError。
+                raise NetworkError(f"provider network failure: {exc}") from exc
+            except httpx.TransportError as exc:
+                raise NetworkError(f"provider network failure: {exc}") from exc
+            if resp.status_code == 401 and attempt == 0 and self._is_oauth_entry():
+                continue
+            if resp.status_code >= 400:
+                try:
+                    err_body: Any = resp.json()
+                except Exception:
+                    err_body = resp.text
+                raise _HttpResponseError(resp.status_code, err_body, dict(resp.headers))
+            return resp.json()
+        raise AssertionError("unreachable")
 
     def _additional_headers(self) -> dict[str, str]:
         """返回可合并到普通 POST 与 SSE 请求的厂商请求头。
@@ -321,28 +338,104 @@ class OpenAICompletionsProvider(Provider):
         return {"type": "image_url", "image_url": {
             "url": f"data:{mime};base64,{media.data}"}}
 
+    @staticmethod
+    def _is_reasoning_details_signature(signature: str | None) -> bool:
+        """判断 ``ThinkingBlock.signature`` 是否承载 OpenRouter ``reasoning_details`` 结构。"""
+        if not signature:
+            return False
+        s = signature.lstrip()
+        if not (s.startswith("{") or s.startswith("[")):
+            return False
+        try:
+            parsed = json.loads(s)
+        except json.JSONDecodeError:
+            return False
+        if isinstance(parsed, dict):
+            t = parsed.get("type")
+            return isinstance(t, str) and t.startswith("reasoning.")
+        if isinstance(parsed, list) and parsed:
+            return all(
+                isinstance(x, dict) and isinstance(x.get("type"), str)
+                and x["type"].startswith("reasoning.")
+                for x in parsed
+            )
+        return False
+
     def _replay_reasoning_details(self, blocks: list[ThinkingBlock]) -> list:
-        """``reasoning_details`` 方言回放：思考文本包装为
-        ``reasoning.summary`` 元素，signature 还原的 encrypted item
-        紧随其后原样带回；无 signature / 解析失败时只带 summary 元素，
-        思考文本不丢失。"""
+        """``reasoning_details`` 方言回放（无状态支持单对象与完整列表形态）。"""
         items: list[Any] = []
         for block in blocks:
-            encrypted: Any = None
+            parsed: Any = None
             if block.signature:
                 try:
                     parsed = json.loads(block.signature)
                 except json.JSONDecodeError:
                     parsed = None
-                if isinstance(parsed, dict):
-                    encrypted = parsed
+            if isinstance(parsed, list) and parsed:
+                # 完整 reasoning_details 数组（含 reasoning.text / 多条 encrypted / summary）原样还原
+                for item in parsed:
+                    if isinstance(item, dict):
+                        items.append(dict(item))
+                continue
             if block.thinking:
                 items.append({"type": "reasoning.summary",
                               "summary": block.thinking,
                               "format": "openai-responses-v1"})
-            if encrypted is not None:
-                items.append(encrypted)
+            if isinstance(parsed, dict):
+                items.append(parsed)
         return items
+
+    @staticmethod
+    def _apply_anthropic_cache_control(
+        body: dict[str, Any], *, ttl: str | None = None
+    ) -> None:
+        """按 pi-ai 规则在 OpenAI Completions 请求体注入 Anthropic ``cache_control``。
+
+        注入位置：
+        1. 首条 ``system`` / ``developer`` 消息；
+        2. 最后一个 ``tools`` 定义；
+        3. 倒序最后一条含非空文本的 ``user`` / ``assistant`` / ``tool`` 消息。
+        """
+        cc: dict[str, Any] = {"type": "ephemeral"}
+        if ttl == "1h":
+            cc["ttl"] = "1h"
+
+        messages = body.get("messages")
+        if isinstance(messages, list):
+            for msg in messages:
+                if msg.get("role") in ("system", "developer"):
+                    content = msg.get("content")
+                    if isinstance(content, str) and content:
+                        msg["content"] = [{"type": "text", "text": content, "cache_control": dict(cc)}]
+                    elif isinstance(content, list):
+                        for part in reversed(content):
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                part["cache_control"] = dict(cc)
+                                break
+                    break
+
+            for msg in reversed(messages):
+                if msg.get("role") not in ("user", "assistant", "tool"):
+                    continue
+                content = msg.get("content")
+                if isinstance(content, str) and content:
+                    msg["content"] = [{"type": "text", "text": content, "cache_control": dict(cc)}]
+                    break
+                if isinstance(content, list):
+                    tagged = False
+                    for part in reversed(content):
+                        if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+                            part["cache_control"] = dict(cc)
+                            tagged = True
+                            break
+                    if tagged:
+                        break
+
+        tools = body.get("tools")
+        if isinstance(tools, list) and tools:
+            last_tool = tools[-1]
+            if isinstance(last_tool, dict):
+                last_tool["cache_control"] = dict(cc)
 
     def _map_message(self, msg: Message) -> list[dict[str, Any]]:
         """单条消息 → chat/completions messages 数组元素（一对多：媒体转移）。"""
@@ -353,11 +446,16 @@ class OpenAICompletionsProvider(Provider):
             thinking_blocks: list[ThinkingBlock] = []
             for block in msg.content:
                 if isinstance(block, ToolCallBlock):
-                    tool_calls.append({
+                    tc_dict: dict[str, Any] = {
                         "id": block.id, "type": "function",
                         "function": {"name": block.name,
                                      "arguments": json.dumps(block.args, ensure_ascii=False)},
-                    })
+                    }
+                    if block.thought_signature:
+                        tc_dict["extra_content"] = {
+                            "google": {"thought_signature": block.thought_signature}
+                        }
+                    tool_calls.append(tc_dict)
                 elif isinstance(block, ThinkingBlock):
                     thinking_blocks.append(block)
                 elif isinstance(block, StructBlock):
@@ -367,12 +465,19 @@ class OpenAICompletionsProvider(Provider):
             out["content"] = "".join(text_parts) or None
             if tool_calls:
                 out["tool_calls"] = tool_calls
-            if thinking_blocks and self._reasoning_dialect:
-                # 出站同方言回写：端点实际说的方言 key 原样写回
-                if self._reasoning_dialect == "reasoning_details":
+            if thinking_blocks:
+                # 优先按已识别方言写回；若进程重启后 _reasoning_dialect 为 None，
+                # 但签名本身携带 reasoning_details 结构，仍无状态原样回放。
+                has_details_sig = any(
+                    self._is_reasoning_details_signature(b.signature)
+                    for b in thinking_blocks
+                )
+                if self._reasoning_dialect == "reasoning_details" or (
+                    self._reasoning_dialect is None and has_details_sig
+                ):
                     out["reasoning_details"] = self._replay_reasoning_details(
                         thinking_blocks)
-                else:
+                elif self._reasoning_dialect:
                     out[self._reasoning_dialect] = "".join(
                         b.thinking for b in thinking_blocks)
             return [out]
@@ -398,51 +503,152 @@ class OpenAICompletionsProvider(Provider):
 
     # ── 响应映射（chat/completions 响应 → ProviderResponse）──────────────
 
+    _PLAIN_REASONING_KEYS: ClassVar[tuple[str, ...]] = (
+        "reasoning_content", "reasoning", "reasoning_text")
     _REASONING_KEYS: ClassVar[tuple[str, ...]] = (
         "reasoning_content", "reasoning_details", "reasoning", "reasoning_text")
     """思考无官方字段的线上方言四种——入站扫描顺序（先见者胜出并记住）。"""
 
     @staticmethod
-    def _parse_reasoning_details(items: list) -> tuple[str, str | None]:
+    def _merge_reasoning_detail(
+        acc: list[dict[str, Any]], item: dict[str, Any]
+    ) -> None:
+        """按 pi-ai 规则增量合并流式 ``reasoning_details`` 条目。"""
+        item_type = item.get("type")
+        if item_type == "reasoning.text":
+            text = item.get("text")
+            sig = item.get("signature")
+            if acc and acc[-1].get("type") == "reasoning.text" and (
+                acc[-1].get("index") is None
+                or item.get("index") is None
+                or acc[-1].get("index") == item.get("index")
+            ):
+                if isinstance(text, str):
+                    acc[-1]["text"] = str(acc[-1].get("text") or "") + text
+                if isinstance(sig, str) and sig and not acc[-1].get("signature"):
+                    acc[-1]["signature"] = sig
+                for k in ("id", "format", "index"):
+                    if acc[-1].get(k) is None and item.get(k) is not None:
+                        acc[-1][k] = item[k]
+                return
+            acc.append(dict(item))
+            return
+        if item_type == "reasoning.summary":
+            summary = item.get("summary")
+            if acc and acc[-1].get("type") == "reasoning.summary" and (
+                acc[-1].get("index") is None
+                or item.get("index") is None
+                or acc[-1].get("index") == item.get("index")
+            ):
+                if isinstance(summary, str):
+                    acc[-1]["summary"] = str(acc[-1].get("summary") or "") + summary
+                for k in ("id", "format", "index"):
+                    if acc[-1].get(k) is None and item.get(k) is not None:
+                        acc[-1][k] = item[k]
+                return
+            acc.append(dict(item))
+            return
+        # reasoning.encrypted 及其他类型离散保留
+        acc.append(dict(item))
+
+    @classmethod
+    def _encode_reasoning_details_signature(
+        cls, merged: list[dict[str, Any]]
+    ) -> str | None:
+        """从合并后的 ``reasoning_details`` 生成 ``ThinkingBlock.signature``。
+
+        - 仅有单个 ``reasoning.encrypted`` 且不含 ``reasoning.text`` 时，保持单对象
+          JSON 字符串（向后兼容既有契约）；
+        - 含多条 ``reasoning.encrypted`` 或任何 ``reasoning.text`` 时，存完整数组 JSON。
+        """
+        encrypted = [x for x in merged if x.get("type") == "reasoning.encrypted"]
+        text_items = [x for x in merged if x.get("type") == "reasoning.text"]
+        if not encrypted and not text_items:
+            return None
+        if len(encrypted) == 1 and not text_items:
+            return json.dumps(encrypted[0], ensure_ascii=False)
+        return json.dumps(merged, ensure_ascii=False)
+
+    @classmethod
+    def _parse_reasoning_details(cls, items: list) -> tuple[str, str | None]:
         """``reasoning_details`` 列表形态逐项解析。
 
-        ``reasoning.summary`` 元素的 ``summary`` 字段按序拼接为思考文本；
-        首个 ``reasoning.encrypted`` 元素的完整 JSON 作为 signature 返回
-        （多轮原样回放用）；其余元素原样 JSON 序列化拼入思考文本（可见、
-        不静默丢弃）。
+        - ``reasoning.summary``：提取 ``summary`` 拼入思考文本；
+        - ``reasoning.text``：提取 ``text`` 拼入思考文本，保留 ``signature``；
+        - ``reasoning.encrypted``：完整保留全部加密项进 signature（单条存对象 JSON，
+          多条或含带签名 ``reasoning.text`` 时存完整列表 JSON）。
         """
         texts: list[str] = []
-        signature: str | None = None
+        merged: list[dict[str, Any]] = []
         for item in items:
-            if isinstance(item, dict) and item.get("type") == "reasoning.summary":
+            if not isinstance(item, dict):
+                texts.append(json.dumps(item, ensure_ascii=False))
+                continue
+            item_type = item.get("type")
+            if item_type == "reasoning.summary":
                 summary = item.get("summary")
                 texts.append(summary if isinstance(summary, str)
                              else json.dumps(item, ensure_ascii=False))
-            elif isinstance(item, dict) and item.get("type") == "reasoning.encrypted":
-                if signature is None:
-                    signature = json.dumps(item, ensure_ascii=False)
+                cls._merge_reasoning_detail(merged, item)
+            elif item_type == "reasoning.text":
+                text = item.get("text")
+                texts.append(text if isinstance(text, str)
+                             else json.dumps(item, ensure_ascii=False))
+                cls._merge_reasoning_detail(merged, item)
+            elif item_type == "reasoning.encrypted":
+                cls._merge_reasoning_detail(merged, item)
             else:
                 texts.append(json.dumps(item, ensure_ascii=False))
-        return "".join(texts), signature
+                merged.append(dict(item))
+        return "".join(texts), cls._encode_reasoning_details_signature(merged)
+
+    def _validate_completion(
+        self,
+        finish_reason: str | None,
+        native_finish_reason: str | None,
+        has_visible_output: bool,
+        provider_data: dict[str, Any],
+    ) -> None:
+        """响应完成态校验钩子（供子类如 OpenRouter 识别静默空响应或原生异常）。"""
+        if native_finish_reason is not None:
+            provider_data["native_finish_reason"] = native_finish_reason
+        if finish_reason in ("error", "network_error"):
+            detail = f" (native_finish_reason: {native_finish_reason})" if native_finish_reason else ""
+            raise ServerError(f"Provider returned finish_reason: {finish_reason}{detail}")
+
+    def _cost_from_usage(self, raw_usage: dict) -> float | None:
+        """从原始 usage 提取计费金额（USD）；默认 ``None``，子类可覆写。"""
+        return None
 
     def _map_response(self, resp: dict) -> ProviderResponse:
         """录制/真实响应 dict → ``ProviderResponse`` （usage 附着到消息）。"""
         choice = resp["choices"][0]
         raw_msg = choice.get("message") or {}
         blocks: list = []
-        # 思考方言入站扫描（记住端点实际说的方言，回放时同 key 写回）
-        for key in self._REASONING_KEYS:
+        # 思考方言入站扫描：独立提取纯文本思考与结构化 reasoning_details，
+        # 避免 reasoning_content 与 reasoning_details 共存时互相覆盖/丢失签名。
+        raw_details = raw_msg.get("reasoning_details")
+        plain_text: str | None = None
+        plain_key: str | None = None
+        for key in self._PLAIN_REASONING_KEYS:
             value = raw_msg.get(key)
             if value:
-                self._reasoning_dialect = key
-                if key == "reasoning_details" and isinstance(value, list):
-                    text, sig = self._parse_reasoning_details(value)
-                    blocks.append(ThinkingBlock(thinking=text, signature=sig))
-                else:
-                    text = value if isinstance(value, str) else json.dumps(
-                        value, ensure_ascii=False)
-                    blocks.append(ThinkingBlock(thinking=text))
+                plain_key = key
+                plain_text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
                 break
+        if isinstance(raw_details, list) and raw_details:
+            self._reasoning_dialect = "reasoning_details"
+            detail_text, sig = self._parse_reasoning_details(raw_details)
+            blocks.append(ThinkingBlock(thinking=detail_text or (plain_text or ""), signature=sig))
+        elif raw_details and isinstance(raw_details, str):
+            self._reasoning_dialect = "reasoning_details"
+            blocks.append(ThinkingBlock(thinking=raw_details))
+        elif plain_text is not None:
+            self._reasoning_dialect = plain_key
+            blocks.append(ThinkingBlock(thinking=plain_text))
+        has_visible_text = bool(
+            isinstance(raw_msg.get("content"), str) and raw_msg["content"].strip()
+        )
         if raw_msg.get("content"):
             blocks.append(TextBlock(text=raw_msg["content"]))
         has_tool_call = False
@@ -453,18 +659,30 @@ class OpenAICompletionsProvider(Provider):
             except json.JSONDecodeError as exc:
                 raise InvalidRequestError(
                     f"tool_call arguments are not valid JSON: {exc}") from exc
+            thought_sig = (
+                (tc.get("extra_content") or {}).get("google") or {}
+            ).get("thought_signature")
             blocks.append(ToolCallBlock(
-                id=tc["id"], name=tc["function"]["name"], args=args))
+                id=tc["id"], name=tc["function"]["name"], args=args,
+                thought_signature=thought_sig if isinstance(thought_sig, str) else None))
         msg = Message(kind=MessageKind.PROVIDER, content=blocks)
         raw_usage = resp.get("usage")
         if raw_usage:   # usage 附着契约：唯一权威落点是 message.usage
             msg.usage = self._usage_from_raw(raw_usage)
         finish_reason = choice.get("finish_reason")
+        native_finish_reason = choice.get("native_finish_reason")
+        provider_data: dict[str, Any] = {"stop_reason": finish_reason}
+        self._validate_completion(
+            finish_reason,
+            native_finish_reason if isinstance(native_finish_reason, str) and native_finish_reason else None,
+            has_visible_text or has_tool_call,
+            provider_data,
+        )
         return ProviderResponse(
             message=msg,
             model=resp.get("model", ""),
             finish=not has_tool_call,   # 默认准则：有 tool_call → False
-            provider_data={"stop_reason": finish_reason},
+            provider_data=provider_data,
         )
 
     # ── 错误归类（_HttpResponseError → flowing.errors 类型）──────────────
@@ -472,29 +690,31 @@ class OpenAICompletionsProvider(Provider):
     def _classify_error(self, exc: "_HttpResponseError") -> ProviderError:
         """HTTP 状态码 → 异常分类（分类表见包 docstring；不重试不兜底）。"""
         status = exc.status_code
-        body = exc.body if isinstance(exc.body, dict) else {}
-        message = (body.get("error") or {}).get("message") or str(exc.body or exc)
-        retry_after = exc.headers.get("retry-after")
+        message = extract_error_message(exc.body, str(exc.body or exc))
+        retry_after = parse_retry_after(
+            exc.headers.get("retry-after") or exc.headers.get("Retry-After")
+        )
         kwargs: dict[str, Any] = {
             "status_code": status,
-            "retry_after": float(retry_after) if retry_after else None,
+            "retry_after": retry_after,
         }
         if status in (401, 403):
             return AuthenticationError(message, **kwargs)
+        if is_quota_exhausted_error(status, exc.body, message):
+            return QuotaExhaustedError(message, **kwargs)
         if status == 429:
             return RateLimitedError(message, **kwargs)
         if status == 413:
             return RequestTooLargeError(message, **kwargs)
         if status == 400:
-            # 上下文溢出 / 内容策略是 400 的特化：按已知错误文案模式识别
-            lowered = message.lower()
-            if "context length" in lowered or "context_length" in lowered \
-                    or "maximum context" in lowered:
+            if is_context_length_error(message):
                 return ContextLengthError(message, **kwargs)
-            if "content_policy" in lowered or "content policy" in lowered:
+            if is_content_policy_error(message):
                 return ContentPolicyError(message, **kwargs)
             return InvalidRequestError(message, **kwargs)
         if status == 422:
+            if is_context_length_error(message):
+                return ContextLengthError(message, **kwargs)
             return InvalidRequestError(message, **kwargs)
         if status >= 500:
             return ServerError(message, **kwargs)
@@ -506,24 +726,16 @@ class OpenAICompletionsProvider(Provider):
         super().__init__(config)
         self._reasoning_dialect = None   # 入站扫描前未知；不建连接（零启动成本）
 
+    def _endpoint_path(self, model: ModelConfig) -> str:
+        """返回请求路径（子类如 Azure 可覆写以附带 api-version）。"""
+        return "/chat/completions"
+
     async def generate(
         self, context: Context, model: ModelConfig
     ) -> ProviderResponse:
-        """非流式单次生成（映射 / 错误归类见各 ``_*`` 方法）。
-
-        .. rubric:: 行为要点
-
-        - 把组装好的上下文映射为 chat/completions 请求体并 POST 到
-          ``/chat/completions``；非 2xx 响应经错误归类映射为
-          :mod:`flowing.errors` 中的明确类型后上抛（不重试、不兜底）。
-        - 2xx 响应映射为 :class:`ProviderResponse`，用量附着到
-          ``message.usage``。
-
-        .. seealso:: 同 :meth:`flowing.providers.Provider.generate` 契约。
-        """
         body = self._build_request(context, model)
         try:
-            resp = await self._post("/chat/completions", body)
+            resp = await self._post(self._endpoint_path(model), body)
         except _HttpResponseError as exc:
             raise self._classify_error(exc) from exc
         return self._map_response(resp)
@@ -545,18 +757,25 @@ class OpenAICompletionsProvider(Provider):
         if cached is None:
             cached = raw_usage.get("cached_tokens")   # Kimi 顶层字段
         cached = cached or 0
-        prompt = raw_usage.get("prompt_tokens", 0)
-        completion = raw_usage.get("completion_tokens", 0)
+        cache_write = details.get("cache_write_tokens") or 0
+        prompt = raw_usage.get("prompt_tokens") or 0
+        completion = raw_usage.get("completion_tokens") or 0
+        reasoning_tokens = (
+            (raw_usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+            or raw_usage.get("reasoning_tokens")
+            or 0
+        )
+        total = raw_usage.get("total_tokens")
         return Usage(
             input=prompt,
-            fresh_input=prompt - cached,   # OpenAI 系：prompt_tokens 含 cache 读
+            fresh_input=max(0, prompt - cached - cache_write),
             output=completion,
             cache_read=cached,
-            cache_write=0,
-            reasoning=(raw_usage.get("completion_tokens_details") or {}).get(
-                "reasoning_tokens", 0),
-            total_tokens=raw_usage.get("total_tokens", prompt + completion),
+            cache_write=cache_write,
+            reasoning=reasoning_tokens,
+            total_tokens=total if isinstance(total, int) else (prompt + completion),
             raw=dict(raw_usage),
+            cost=self._cost_from_usage(raw_usage),
         )
 
     # ── 流式（真 SSE）：正文 / 思考 / 工具调用逐 delta ───────────────────
@@ -580,51 +799,10 @@ class OpenAICompletionsProvider(Provider):
         return {}
 
     def _parse_tool_args(self, raw: str) -> dict:
-        """流式累积的工具参数 → 对象；JSON 容错（坏转义/残缺 → 尽力修复）。
+        """流式累积的工具参数 → 对象；委托 ``_http.parse_streaming_tool_args``。"""
+        from flowing.providers._http import parse_streaming_tool_args
 
-        与 pi-ai ``parseStreamingJson`` 同思路：先严格解析，失败则做浅层
-        修复（剥离尾随逗号 / 补闭合），仍失败回退 ``{}`` 不抛异常——流式
-        下工具参数可能被 finish 截断，不应让回合崩溃。非流式路径
-        (``_map_response``) 保持严格（参数残缺属上游缺陷，明确报错）。
-        """
-        s = raw.strip()
-        if not s:
-            return {}
-        try:
-            parsed = json.loads(s)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            pass
-        repaired = s
-        if not repaired.endswith("}"):
-            # 补闭合：数一下未配对的开括号/方括号（跳过字符串字面量内）
-            depth = 0
-            in_str = False
-            esc = False
-            for ch in repaired:
-                if in_str:
-                    if esc:
-                        esc = False
-                    elif ch == "\\":
-                        esc = True
-                    elif ch == '"':
-                        in_str = False
-                    continue
-                if ch == '"':
-                    in_str = True
-                elif ch in "{[":
-                    depth += 1
-                elif ch in "}]":
-                    depth -= 1
-            repaired += "}" * max(depth, 0)
-        # 容错：坏转义（如裸换行在字符串里）走 partial 解析前先剥掉非法控制符
-        try:
-            parsed = json.loads(repaired)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            pass
-        # 终极兜底：不抛，返回 {}（宁可空参数也不崩回合）
-        return {}
+        return parse_streaming_tool_args(raw)
 
     async def generate_stream(
         self, context: Context, model: ModelConfig
@@ -659,21 +837,38 @@ class OpenAICompletionsProvider(Provider):
         归类上抛；超时 / 传输层失败同 :meth:`generate`。
         """
         import httpx
+        from flowing.providers._http import open_stream_with_oauth_retry
 
-        base_url = self.config.get("base_url") or self.default_base_url
-        if not base_url:
-            raise FlowingError(
-                f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
-        url = f"{str(base_url).rstrip('/')}/chat/completions"
         body = self._build_request(context, model)
         body["stream"] = True
-        body["stream_options"] = {"include_usage": True}
+        if self.supports_stream_options:
+            body["stream_options"] = {"include_usage": True}
+
+        def _build_stream_call(auth: Any) -> tuple[str, dict[str, str], dict[str, Any]]:
+            base_url = auth.base_url or self.config.get("base_url") or self.default_base_url
+            if not base_url:
+                raise FlowingError(
+                    f"provider entry is missing base_url (adapter {self.name!r} has no official default endpoint)")
+            url = f"{str(base_url).rstrip('/')}{self._endpoint_path(model)}"
+            headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+            if auth.api_key:
+                headers["Authorization"] = f"Bearer {auth.api_key}"
+            headers.update(auth.headers)
+            headers.update(self._additional_headers())
+            merge_config_headers(headers, self.config)
+            return url, headers, {"json": body}
 
         cidx = {"next": 0}
         think_idx = {"v": None}     # 思考块 content_index
         text_idx = {"v": None}      # 正文块 content_index
-        tools: dict[object, dict] = {}   # stream index/id -> {idx,id,name,args}
+        tools: dict[object, dict] = {}   # stream index/id -> {idx,id,name,args,thought_sig}
         finish_reason = None
+        seen_done = False
+        native_finish_reason: str | None = None
+        stream_model: str | None = None
+        has_visible_text = False
+        streamed_reasoning_details: list[dict[str, Any]] = []
+        streamed_thinking_text: list[str] = []
         last_usage: dict | None = None
         stream_provider_data: dict[str, Any] = {}
 
@@ -690,41 +885,60 @@ class OpenAICompletionsProvider(Provider):
                     continue   # 残缺工具调用（缺 id/name）不产块
                 block = ToolCallBlock(
                     id=slot["id"], name=slot["name"],
-                    args=self._parse_tool_args(slot["args"]))
+                    args=self._parse_tool_args(slot["args"]),
+                    thought_signature=slot.get("thought_sig"))
                 yield ProviderDelta(kind="tool_use", text="",
                                     content_index=slot["idx"], block=block)
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-                async with client.stream("POST", url, json=body,
-                                         headers=self._stream_headers()) as resp:
-                    if resp.status_code >= 400:
-                        try:
-                            err_bytes = await resp.aread()
-                        except Exception:
-                            err_bytes = b""
-                        try:
-                            err_body = json.loads(err_bytes or b"{}")
-                        except Exception:
-                            err_body = (err_bytes or b"").decode("utf-8", "replace")
-                        raise self._classify_error(
-                            _HttpResponseError(resp.status_code, err_body,
-                                               dict(resp.headers)))
-                    async for raw_line in resp.aiter_lines():
+            async with open_stream_with_oauth_retry(
+                self, _build_stream_call, resolve_timeout(self.config)
+            ) as resp:
+                if resp.status_code >= 400:
+                    try:
+                        err_bytes = await resp.aread()
+                    except Exception:
+                        err_bytes = b""
+                    try:
+                        err_body = json.loads(err_bytes or b"{}")
+                    except Exception:
+                        err_body = (err_bytes or b"").decode("utf-8", "replace")
+                    raise self._classify_error(
+                        _HttpResponseError(resp.status_code, err_body,
+                                           dict(resp.headers)))
+                async for raw_line in resp.aiter_lines():
                         line = raw_line.strip()
                         if not line.startswith("data:"):
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
+                            seen_done = True
                             break
                         try:
                             chunk = json.loads(data)
                         except json.JSONDecodeError:
                             continue
+                        if not isinstance(chunk, dict):
+                            continue
                         if chunk.get("error"):
+                            err_obj = chunk["error"]
+                            raw_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                            parsed_code: int | None = None
+                            if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                                parsed_code = raw_code
+                            elif isinstance(raw_code, str) and raw_code.isdigit():
+                                parsed_code = int(raw_code)
+                            raw_status = chunk.get("status")
+                            status_code = (
+                                parsed_code
+                                if parsed_code is not None and parsed_code >= 400
+                                else (raw_status if isinstance(raw_status, int) else 400)
+                            )
                             raise self._classify_error(_HttpResponseError(
-                                chunk.get("status", 400),
-                                {"error": chunk["error"]}, {}))
+                                status_code,
+                                {"error": err_obj}, {}))
+                        if isinstance(chunk.get("model"), str) and chunk["model"]:
+                            stream_model = chunk["model"]
                         stream_provider_data.update(
                             self._provider_data_from_chunk(chunk))
                         if chunk.get("usage") is not None:
@@ -733,36 +947,60 @@ class OpenAICompletionsProvider(Provider):
                         if not choices:
                             continue   # 独立 usage chunk（choices 为空）
                         choice = choices[0]
+                        if choice.get("usage") is not None:
+                            last_usage = choice["usage"]
                         if choice.get("finish_reason") is not None:
                             finish_reason = choice["finish_reason"]
+                        if isinstance(choice.get("native_finish_reason"), str) and choice["native_finish_reason"]:
+                            native_finish_reason = choice["native_finish_reason"]
                         delta = choice.get("delta") or {}
-                        # 思考（方言首现胜出并记住，供出站回写）
-                        for key in self._REASONING_KEYS:
-                            rv = delta.get(key)
-                            if not rv:
-                                continue
-                            self._reasoning_dialect = key
+                        # 独立提取 reasoning_details 与纯文本思考，防止共存时丢失签名或文本
+                        rv_details = delta.get("reasoning_details")
+                        detail_text_emitted = False
+                        if isinstance(rv_details, list) and rv_details:
+                            self._reasoning_dialect = "reasoning_details"
                             if think_idx["v"] is None:
                                 think_idx["v"] = await _alloc()
-                            if key == "reasoning_details" and isinstance(rv, list):
-                                # 列表形态逐项解析：summary 拼思考文本，
-                                # encrypted item JSON 随 delta 签名携带
-                                text, sig = self._parse_reasoning_details(rv)
-                                if text:
-                                    yield ProviderDelta(kind="thinking", text=text,
-                                                        content_index=think_idx["v"])
-                                if sig is not None:
-                                    yield ProviderDelta(kind="thinking", text="",
-                                                        content_index=think_idx["v"],
-                                                        signature=sig)
-                            else:
-                                text = rv if isinstance(rv, str) else json.dumps(
-                                    rv, ensure_ascii=False)
+                            for item in rv_details:
+                                if isinstance(item, dict):
+                                    self._merge_reasoning_detail(streamed_reasoning_details, item)
+                            text, sig = self._parse_reasoning_details(rv_details)
+                            if text:
+                                detail_text_emitted = True
+                                streamed_thinking_text.append(text)
                                 yield ProviderDelta(kind="thinking", text=text,
                                                     content_index=think_idx["v"])
-                            break
+                            if sig is not None:
+                                yield ProviderDelta(kind="thinking", text="",
+                                                    content_index=think_idx["v"],
+                                                    signature=sig)
+                        elif isinstance(rv_details, str) and rv_details:
+                            self._reasoning_dialect = "reasoning_details"
+                            if think_idx["v"] is None:
+                                think_idx["v"] = await _alloc()
+                            detail_text_emitted = True
+                            streamed_thinking_text.append(rv_details)
+                            yield ProviderDelta(kind="thinking", text=rv_details,
+                                                content_index=think_idx["v"])
+                        if not detail_text_emitted:
+                            for key in self._PLAIN_REASONING_KEYS:
+                                rv = delta.get(key)
+                                if not rv:
+                                    continue
+                                if self._reasoning_dialect is None:
+                                    self._reasoning_dialect = key
+                                if think_idx["v"] is None:
+                                    think_idx["v"] = await _alloc()
+                                text = rv if isinstance(rv, str) else json.dumps(
+                                    rv, ensure_ascii=False)
+                                streamed_thinking_text.append(text)
+                                yield ProviderDelta(kind="thinking", text=text,
+                                                    content_index=think_idx["v"])
+                                break
                         content = delta.get("content")
                         if content:
+                            if isinstance(content, str) and content.strip():
+                                has_visible_text = True
                             if text_idx["v"] is None:
                                 text_idx["v"] = await _alloc()
                             yield ProviderDelta(kind="text", text=content,
@@ -773,7 +1011,7 @@ class OpenAICompletionsProvider(Provider):
                             if key is None:
                                 continue
                             slot = tools.setdefault(
-                                key, {"idx": None, "id": None, "name": None, "args": ""})
+                                key, {"idx": None, "id": None, "name": None, "args": "", "thought_sig": None})
                             if slot["idx"] is None:
                                 slot["idx"] = await _alloc()
                             if slot["id"] is None and tc.get("id"):
@@ -782,6 +1020,9 @@ class OpenAICompletionsProvider(Provider):
                             if slot["name"] is None and fn.get("name"):
                                 slot["name"] = fn["name"]
                             slot["args"] += fn.get("arguments") or ""
+                            tsig = ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                            if isinstance(tsig, str) and tsig and slot["thought_sig"] is None:
+                                slot["thought_sig"] = tsig
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(f"provider request timed out: {exc}") from exc
         except ssl.SSLError as exc:
@@ -790,12 +1031,38 @@ class OpenAICompletionsProvider(Provider):
         except httpx.TransportError as exc:
             raise NetworkError(f"provider network failure: {exc}") from exc
 
-        # 流结束：先产工具块（整段参数），再产末帧（usage + finish_reason）
+        if not seen_done and finish_reason is None:
+            raise NetworkError(
+                "OpenAI Completions stream ended unexpectedly before finish_reason or [DONE]"
+            )
+
+        # 若流中收集到多条 encrypted 或带签名 reasoning.text，用完整 ThinkingBlock 定型
+        if think_idx["v"] is not None and streamed_reasoning_details:
+            final_sig = self._encode_reasoning_details_signature(streamed_reasoning_details)
+            if final_sig is not None and final_sig.startswith("["):
+                yield ProviderDelta(
+                    kind="thinking", text="", content_index=think_idx["v"],
+                    block=ThinkingBlock(
+                        thinking="".join(streamed_thinking_text),
+                        signature=final_sig,
+                    ),
+                )
+
+        # 流结束：先产工具块（整段参数），再校验完成态并产末帧（usage + finish_reason）
+        has_tools = False
         async for d in _finalize_tools():
+            has_tools = True
             yield d
         stream_provider_data["stop_reason"] = finish_reason
+        self._validate_completion(
+            finish_reason,
+            native_finish_reason,
+            has_visible_text or has_tools,
+            stream_provider_data,
+        )
         yield ProviderDelta(
             kind="text", text="", content_index=cidx["next"],   # 未使用 index：末帧只载 usage/finish，不污染已累积块
             usage=self._usage_from_raw(last_usage) if last_usage else None,
             provider_data=stream_provider_data,
+            model=stream_model,
         )

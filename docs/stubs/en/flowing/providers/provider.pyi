@@ -14,10 +14,12 @@ descriptions (:class:`ProviderConfigField`) and model-option descriptions
 (:class:`ProviderRegistry`); and the ``providers.yaml`` loader
 (:func:`load_provider_candidates`).
 
-The three adapter-family base classes and built-in vendor adapters are in
+The five adapter-family base classes and built-in vendor adapters are in
 :mod:`flowing.providers.openai_completions`,
-:mod:`flowing.providers.openai_responses`, and
-:mod:`flowing.providers.anthropic_messages`. Package-wide contracts—explicit
+:mod:`flowing.providers.openai_responses`,
+:mod:`flowing.providers.anthropic_messages`,
+:mod:`flowing.providers.google_genai`, and
+:mod:`flowing.providers.bedrock_converse`. Package-wide contracts—explicit
 inheritance, lazy creation, the distinction between adapter classes and
 Provider entries, the ``providers.yaml`` schema, error classification, and
 credential security—are documented in :mod:`flowing.providers`.
@@ -623,7 +625,8 @@ class Provider(ABC):
     .. seealso::
 
         :class:`OpenAICompletionsProvider`, :class:`OpenAIResponsesProvider`,
-        and :class:`AnthropicMessagesProvider` determine API-format families.
+        :class:`AnthropicMessagesProvider`, :class:`GoogleGenAIProvider`, and
+        :class:`BedrockConverseProvider` determine API-format families.
         :class:`ProviderConfigField` describes adapter configuration fields.
         :class:`ModelConfigField` describes model options displayed by configuration tools.
         :func:`provider_adapters` enumerates registered adapter classes.
@@ -764,10 +767,9 @@ class Provider(ABC):
             The request body exceeded the byte-size limit (HTTP 413). This is
             not retryable.
         :raises flowing.errors.QuotaExhaustedError:
-            The quota or balance is exhausted and is not retryable. Built-in
-            adapters classify every HTTP 429 as ``RateLimitedError`` rather
-            than distinguishing exhausted quota; this error type is available
-            to adapters that can make that distinction.
+            The quota or balance is exhausted (HTTP 402 or explicit
+            billing/credit error codes and messages) and is not retryable,
+            distinct from transient ``RateLimitedError``.
 
         .. seealso::
 
@@ -860,14 +862,22 @@ class Provider(ABC):
           :class:`flowing.errors.AuthenticationError`.
         - Do not write the returned value to messages, ``_provided``, logs,
           or persisted files.
-        - Credential refresh is not supported. Credentials are bound
-          statically at construction; the request path reports expired or
-          invalid credentials, usually as
-          :class:`flowing.errors.AuthenticationError`. The framework does
-          not refresh them automatically or provide a refresh hook.
+        - This method returns only static credentials (such as ``api_key``).
+          OAuth slot credential refresh and single-retry 401 forced refresh
+          go through async :meth:`resolve_auth`.
 
-        .. seealso:: :class:`ProviderConfig` stores the credential source.
+        .. seealso::
+            :meth:`resolve_auth` resolves static or OAuth credentials asynchronously.
+            :class:`ProviderConfig` stores the credential source.
         """
+        ...
+
+    async def resolve_auth(self, *, force_refresh: bool = False) -> Any:
+        """Resolve effective credentials for a call (static API key or OAuth slot with on-demand refresh)."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release async resources held by the Provider (default no-op)."""
         ...
 
     @classmethod
