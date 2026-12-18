@@ -161,3 +161,92 @@ def test_multi_yaml_skill_loads(fixtures_dir):
     assert skill.content.source == "# Instructions\nReview the supplied text."
     assert skill.args_schema["text"]["type"] == "string"
     assert skill.on_load(None, {}) == "loaded"
+
+
+@pytest.mark.parametrize("indicator,body,expected", [
+    ("|", "  Demo\n", "Demo\n"),
+    ("|-", "  Demo\n", "Demo"),
+    ("|+", "  Demo\n", "Demo\n"),
+    ("|+", "  Demo\n\n", "Demo\n\n"),
+    (">", "  Demo\n", "Demo\n"),
+    (">+", "  Demo\n", "Demo\n"),
+    (">+", "  Demo\n\n", "Demo\n\n"),
+])
+def test_multi_yaml_preserves_block_scalar_chomping(indicator, body, expected):
+    text = f"description: {indicator}\n{body}---\na: 1\n"
+    assert parse_fya(text).fields["description"] == expected
+    assert load_fya_yaml(split_fya(text).yaml_text)["description"] == expected
+    assert load_fya_yaml(text)["description"] == expected
+
+
+@pytest.mark.parametrize("sep_char", ["\u2028", "\u2029", "\x85"])
+def test_script_unicode_line_separators_keep_physical_line_alignment(sep_char):
+    source = f'value = "a{sep_char}b"\n'
+    raw = split_fya("---\n$script:\n" + source + "---\n$description:\ntext\n")
+    assert raw.script == source
+    assert raw.blocks == {"description": "text\n"}
+
+
+def test_script_cr_line_endings_split_correctly():
+    text = "---\r$script:\rx = 1\r---\r$description:\rtext\r"
+    raw = split_fya(text)
+    assert raw.script == "x = 1\r"
+    assert raw.blocks == {"description": "text\r"}
+
+
+def test_compile_agent_preserves_unicode_line_separator_in_script(tmp_path):
+    fya = tmp_path / "unicode_sep.agent.fya"
+    fya.write_text(
+        'description: demo\n'
+        '---\n'
+        '$script:\n'
+        'MARKER = "a\u2028b"\n'
+        'def get_marker(self):\n'
+        '    return "c\u2028d"\n',
+        encoding="utf-8",
+    )
+    cls = compile_fya_class(fya, project_root=tmp_path)
+    assert cls.get_marker(None) == "c\u2028d"
+
+
+def test_yaml_error_reports_source_line_numbers():
+    text = (
+        "description: demo\n"
+        "---\n"
+        "$system_prompt:\n"
+        "Prompt\n"
+        "More prompt\n"
+        "---\n"
+        "metadata: {}\n"
+        "metadata: {}\n"
+    )
+    with pytest.raises(FormatError) as exc_info:
+        parse_fya(text)
+    message = str(exc_info.value)
+    assert "line 7" in message
+    assert "line 8" in message
+
+
+def test_cross_section_duplicate_yaml_field_reports_source_lines():
+    text = (
+        "description: one\n"
+        "---\n"
+        "$system_prompt:\n"
+        "Prompt\n"
+        "---\n"
+        "metadata: {}\n"
+        "description: two\n"
+    )
+    with pytest.raises(FormatError) as exc_info:
+        parse_fya(text)
+    message = str(exc_info.value)
+    assert "line 7" in message
+    assert "first declared at line 1" in message
+
+
+def test_duplicate_block_and_body_report_source_lines():
+    with pytest.raises(FormatError, match=r"line 7.*first declared at line 2"):
+        split_fya("---\n$description:\nfirst\n---\na: 1\n---\n$description:\nsecond\n")
+    with pytest.raises(FormatError, match=r"line 6.*first declared at line 2"):
+        split_fya("---\nFirst body\n---\na: 1\n---\nSecond body\n")
+

@@ -54,10 +54,10 @@ import io
 import re
 import tokenize
 from dataclasses import dataclass, field
-from typing import Any, Callable, Collection, Mapping
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from ruamel.yaml import YAML   # 全项目统一 ruamel（与 flowing.model 同库）
-from ruamel.yaml.error import YAMLError
+from ruamel.yaml.error import MarkedYAMLError, YAMLError
 from ruamel.yaml.nodes import MappingNode
 
 from flowing.errors import FormatError, MissingFieldError, NameMismatchError
@@ -147,6 +147,10 @@ class RawFya:
 
     body: str | None = None
     """匿名正文块原文；空正文为 ``""``，未声明为 ``None``。"""
+
+    _yaml_sections: tuple[tuple[int, str], ...] = field(
+        default=(), repr=False, compare=False)
+    """各 YAML 配置段的 ``(1-based 起始行号, 原始文本)``，供诊断定位。"""
 
 
 @dataclass(frozen=True)
@@ -349,7 +353,7 @@ def parse_fya(
     .. seealso:: :class:`FyaDocument` —— 产物契约。
     """
     raw = split_fya(text)
-    fields = load_fya_yaml(raw.yaml_text)
+    fields = _load_raw_yaml(raw)
     for name in entry_fields:
         if name in fields:
             items = fields[name]
@@ -362,6 +366,30 @@ def parse_fya(
 # ---------------------------------------------------------------------------
 # 第 1 层：文本切分
 # ---------------------------------------------------------------------------
+
+_LINE_PATTERN = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+")
+"""物理行切分模式：仅识别 CRLF / LF / CR，不拆 U+2028 等 Unicode 字符。"""
+
+
+def _split_lines(text: str) -> list[str]:
+    """按物理换行符（CRLF / LF / CR）切分行，与 Python tokenizer / AST 一致。"""
+    return _LINE_PATTERN.findall(text)
+
+
+def _join_yaml_parts(parts: Sequence[str]) -> str:
+    """按原换行边界拼接多段 YAML，不向已有行尾额外插入空行。"""
+    if not parts:
+        return ""
+    joined = [parts[0]]
+    for part in parts[1:]:
+        prev = joined[-1]
+        if prev and not prev.endswith(("\n", "\r")):
+            joined.append("\n---\n")
+        else:
+            joined.append("---\n")
+        joined.append(part)
+    return "".join(joined)
+
 
 _BLOCK_HEADER_PATTERN = re.compile(r"^\$([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*):$")
 """块头模式：``$<点分路径>:`` 独占一行；段字符集不含 ``[``，下标段天然失配。"""
@@ -439,7 +467,8 @@ def _script_section_end(lines: list[str], start: int) -> int:
     end = len(lines)
     depth = 0
     statement_start = True
-    tokens = tokenize.generate_tokens(io.StringIO("".join(lines[start:])).readline)
+    tokens = tokenize.generate_tokens(
+        io.StringIO("".join(lines[start:]), newline=None).readline)
     try:
         for token in tokens:
             index = start + token.start[0] - 1
@@ -515,31 +544,45 @@ def split_fya(text: str) -> RawFya:
 
     .. seealso:: :func:`load_fya_yaml` —— 紧接着的 YAML 加载层。
     """
-    lines = text.splitlines(keepends=True)
-    yaml_parts: list[str] = []
+    lines = _split_lines(text)
+    yaml_sections: list[tuple[int, str]] = []
     blocks: dict[str, str] = {}
+    block_lines: dict[str, int] = {}
     body: str | None = None
+    body_line: int | None = None
     script: str | None = None
+    script_line: int | None = None
     current_path: str | None = None
     current_kind: str | None = None
+    current_line: int | None = None
     parts: list[str] = []
 
     def close_current():
-        nonlocal body, script, current_kind, current_path, parts
+        nonlocal body, body_line, script, script_line
+        nonlocal current_kind, current_path, current_line, parts
         content = "".join(parts)
         if current_kind == "body":
             if body is not None:
-                raise FormatError("the anonymous body block appears more than once")
+                raise FormatError(
+                    f"the anonymous body block appears more than once "
+                    f"(line {current_line}, first declared at line {body_line})")
             body = content
+            body_line = current_line
         elif current_path == "script":
             if script is not None:
-                raise FormatError("the $script block appears more than once")
+                raise FormatError(
+                    f"the $script block appears more than once "
+                    f"(line {current_line}, first declared at line {script_line})")
             script = content
+            script_line = current_line
         elif current_path is not None:
             if current_path in blocks:
-                raise FormatError(f"duplicate block path: ${current_path}:")
+                raise FormatError(
+                    f"duplicate block path: ${current_path}: "
+                    f"(line {current_line}, first declared at line {block_lines[current_path]})")
             blocks[current_path] = content
-        current_kind = current_path = None
+            block_lines[current_path] = current_line or 1
+        current_kind = current_path = current_line = None
         parts = []
 
     start = 0
@@ -548,12 +591,18 @@ def split_fya(text: str) -> RawFya:
         header = None if first else _separated_header_at(lines, start)
         if header is not None:
             close_current()
+            header_line = start + 1
             if header == "script" and script is not None:
-                raise FormatError("the $script block appears more than once")
+                raise FormatError(
+                    f"the $script block appears more than once "
+                    f"(line {header_line}, first declared at line {script_line})")
             if header in blocks:
-                raise FormatError(f"duplicate block path: ${header}:")
+                raise FormatError(
+                    f"duplicate block path: ${header}: "
+                    f"(line {header_line}, first declared at line {block_lines[header]})")
             current_kind = "block"
             current_path = header
+            current_line = header_line
             start += 1
             end = (_script_section_end(lines, start) if header == "script"
                    else _text_section_end(lines, start))
@@ -564,7 +613,7 @@ def split_fya(text: str) -> RawFya:
             if first or _is_yaml_mapping(content):
                 close_current()
                 if content:
-                    yaml_parts.append(content)
+                    yaml_sections.append((start + 1, content))
             else:
                 end = _text_section_end(lines, start)
                 content = "".join(lines[start:end])
@@ -575,6 +624,7 @@ def split_fya(text: str) -> RawFya:
                 else:
                     close_current()
                     current_kind = "body"
+                    current_line = start + 1
                     parts = [content]
         if end == len(lines):
             break
@@ -582,8 +632,9 @@ def split_fya(text: str) -> RawFya:
         first = False
 
     close_current()
-    return RawFya(yaml_text="\n---\n".join(yaml_parts),
-                  blocks=blocks, body=body, script=script)
+    yaml_text = _join_yaml_parts([section for _, section in yaml_sections])
+    return RawFya(yaml_text=yaml_text, blocks=blocks, body=body, script=script,
+                  _yaml_sections=tuple(yaml_sections))
 
 
 # ---------------------------------------------------------------------------
@@ -632,27 +683,73 @@ def load_fya_yaml(text: str) -> dict[str, Any]:
 
     .. seealso:: :data:`flowing.parsable.PENDING` —— 哨兵语义本体。
     """
+    return _load_yaml_sections(((1, text),))
+
+
+def _load_raw_yaml(raw: RawFya) -> dict[str, Any]:
+    """按切分记录的源文件起始行号加载 ``RawFya`` 中的全部 YAML 段。"""
+    if raw._yaml_sections:
+        return _load_yaml_sections(raw._yaml_sections)
+    return _load_yaml_sections(((1, raw.yaml_text),)) if raw.yaml_text else {}
+
+
+def _shift_yaml_error(exc: YAMLError, offset: int) -> None:
+    """将单段 YAML 异常中的行号偏移回原 ``.fya`` 文件行号。"""
+    if offset and isinstance(exc, MarkedYAMLError):
+        if exc.problem_mark is not None:
+            exc.problem_mark.line += offset
+        if exc.context_mark is not None and exc.context_mark is not exc.problem_mark:
+            exc.context_mark.line += offset
+
+
+def _load_yaml_sections(sections: Sequence[tuple[int, str]]) -> dict[str, Any]:
     data: dict[str, Any] = {}
-    try:
-        for index, document in enumerate(YAML(typ="safe").load_all(text), 1):
-            if document is None:
-                continue
-            if not isinstance(document, dict):
-                first = next(
-                    (i + 1 for i, line in enumerate(text.splitlines())
-                     if line.strip() and not line.lstrip().startswith("#")), 1)
-                raise FormatError(
-                    f".fya top level must be a mapping, got "
-                    f"{type(document).__name__} in document {index} "
-                    f"(stream starting at line {first})")
-            repeated = data.keys() & document.keys()
-            if repeated:
-                raise FormatError(
-                    f"duplicate top-level YAML field in document {index}: "
-                    f"{sorted(repeated, key=str)!r}")
-            data.update(document)
-    except YAMLError as exc:
-        raise FormatError(f".fya top-level YAML syntax error:\n{exc}") from exc
+    seen_lines: dict[Any, int] = {}
+    doc_index = 0
+    for start_line, section_text in sections:
+        offset = start_line - 1
+        yaml = YAML(typ="safe")
+        try:
+            for node in yaml.compose_all(section_text):
+                doc_index += 1
+                if node is None:
+                    continue
+                doc_line = start_line + (
+                    node.start_mark.line if node.start_mark is not None else 0)
+                document = yaml.constructor.construct_document(node)
+                if document is None:
+                    continue
+                if not isinstance(document, dict):
+                    raise FormatError(
+                        f".fya top level must be a mapping, got "
+                        f"{type(document).__name__} in document {doc_index} "
+                        f"(line {doc_line})")
+                doc_key_lines: dict[Any, int] = {}
+                if isinstance(node, MappingNode):
+                    for key_node, _ in node.value:
+                        if key_node.start_mark is not None:
+                            key_line = start_line + key_node.start_mark.line
+                            try:
+                                key_obj = yaml.constructor.construct_object(key_node)
+                                doc_key_lines.setdefault(key_obj, key_line)
+                            except (YAMLError, TypeError):
+                                continue
+                repeated = data.keys() & document.keys()
+                if repeated:
+                    details = ", ".join(
+                        f"{key!r} (line {doc_key_lines.get(key, doc_line)}, "
+                        f"first declared at line {seen_lines[key]})"
+                        for key in sorted(repeated, key=str)
+                    )
+                    raise FormatError(
+                        f"duplicate top-level YAML field in document {doc_index}: "
+                        f"{details}")
+                data.update(document)
+                for key in document:
+                    seen_lines[key] = doc_key_lines.get(key, doc_line)
+        except YAMLError as exc:
+            _shift_yaml_error(exc, offset)
+            raise FormatError(f".fya top-level YAML syntax error:\n{exc}") from exc
     return _map_pending(data)
 
 

@@ -18,7 +18,7 @@ from typing import Any
 from flowing.errors import FormatError, SkillNameConflictError, SkillNotFoundError
 from flowing.params import InjectionKey, expand_args_schema
 from flowing.parsable import PENDING, Parsable
-from flowing.parser import FieldSpec, assemble_fields, load_fya_yaml, split_fya
+from flowing.parser import FieldSpec, _load_raw_yaml, assemble_fields, load_fya_yaml, split_fya
 from flowing.paths import (
     classify_ref,
     fnmatch_keys,
@@ -493,7 +493,7 @@ def _parse_skill_fya(path: Path, identity: str) -> Skill:
         raise FormatError(
             f"{path} contains named blocks unsupported by Skill definitions: {sorted(raw.blocks)}"
             " (Skill body is declared via the content field; $script is only for defining on_load)")
-    fields = load_fya_yaml(raw.yaml_text)
+    fields = _load_raw_yaml(raw)
     if raw.body is not None:
         current_content = fields.get("content", PENDING)
         if current_content is not PENDING and current_content is not None:

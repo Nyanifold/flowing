@@ -22,7 +22,7 @@ from flowing.errors import (
     ToolNotFoundError,
 )
 from flowing.params import expand_args_schema, schema_to_model
-from flowing.parser import FieldSpec, assemble_fields, load_fya_yaml, split_fya
+from flowing.parser import FieldSpec, _load_raw_yaml, assemble_fields, split_fya
 from flowing.paths import (
     GLOB_META,
     classify_ref,
@@ -142,7 +142,7 @@ class _ToolBuilder:
         raw = split_fya(self.path.read_text(encoding="utf-8"))
         if raw.blocks or raw.script is not None or raw.body is not None:
             raise FormatError(f"{self.path} contains blocks unsupported by Tool definitions")
-        self.fields = load_fya_yaml(raw.yaml_text)
+        self.fields = _load_raw_yaml(raw)
         self.tool_type = self.fields.get("type")
         if self.tool_type not in ("script", "cli", "request", "mcp"):
             raise FormatError(

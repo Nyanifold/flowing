@@ -87,6 +87,7 @@ from flowing.parser import (
     EntryRef,
     FieldSpec,
     FyaDocument,
+    _split_lines,
     assemble_fields,
     parse_fya,
     split_as,
@@ -233,7 +234,7 @@ def _rename_user_setup(script: str) -> str:
     tree = ast.parse(script)
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "setup":
-            lines = script.splitlines(keepends=True)
+            lines = _split_lines(script)
             line = lines[node.lineno - 1]
             def_at = line.index("def", node.col_offset)
             name_at = line.index("setup", def_at + 3)
@@ -267,7 +268,7 @@ def _split_script(script: str) -> tuple[str, str, list[str]]:
     :return: ``(模块级段文本, 类体段文本, future import 语句列表)``。
     """
     tree = ast.parse(script)
-    lines = script.splitlines(keepends=True)
+    lines = _split_lines(script)
 
     def _is_on_decorator(dec: ast.expr) -> bool:
         # @on(...) / @on(...)[pattern] / 裸 @on 三形态，剥 Call/Subscript 取底名
@@ -727,7 +728,7 @@ def _emit_source(
 
     if script.strip():
         body_lines.append("")
-        body_lines.extend(script.rstrip("\r\n").splitlines())
+        body_lines.extend(line.rstrip("\r\n") for line in _split_lines(script.rstrip("\r\n")))
     if need_wrapper:
         body_lines.append("")
         body_lines.append("async def setup(self, **kwargs):")
@@ -763,7 +764,7 @@ def _emit_source(
         # $script 模块级段（无 self 函数 / 类声明 / 赋值 / import 等，
         # 保序）——方法体经模块 globals 可见；跟在编译器 import 之后，
         # 可引用其中的 Agent / Parsable 等名字
-        parts += module_script.splitlines() + ["", ""]
+        parts += [line.rstrip("\r\n") for line in _split_lines(module_script)] + ["", ""]
     else:
         parts += ["", ""]
     parts.extend(constants)
