@@ -10,6 +10,64 @@ Change-by-change details for each version are in [`changelogs/`](changelogs/); t
 每个发布版本使用一个 `changelogs/vX.Y.Z.md` 文件；改动逐项成章并同步中英文，每项写明用法。只有存在不兼容性时才补充迁移方法。
 Each release has one `changelogs/vX.Y.Z.md` file. Give every change its own bilingual section and describe how to use it; include migration guidance only when a change is incompatible.
 
+## [0.2.0] - 2027-01-01
+
+### 中文
+
+重构双平面多持久化后端架构（File v2 / SQLite WAL / PostgreSQL / Memory / Noop）并支持按 Agent 与状态袋异构路由及 `domain_id` 多域隔离；引入零持久化 IO 的 `Runtime` 构造、两阶段启停与 `Plugin.start()` 异步生命周期；统一 `AgentConfig` / `PersistencePolicy` 与异步命名状态袋；将 `LoggingPlugin` 正式毕业至 `flowing.plugins.logging` 并提供可插拔 `LogSink`（含 `DatabaseLogSink`）。
+
+#### 新增
+
+- 多持久化后端与异构策略：新增 `flowing.persistence` 子包，提供 `MessageStore` / `KvStore` / `PersistenceBackend` / `BackendRegistry` 契约，内置 `FilePersistenceBackend`、`SqlitePersistenceBackend`（零外部依赖 WAL 权威表）、`PostgresPersistenceBackend`（可选依赖 `flowing-agent[postgres]`，支持 `JSONB` / `TIMESTAMPTZ` / `table_prefix` / 可选 `flowing_message_events` 审计表）、`MemoryPersistenceBackend` 与 `NoopPersistenceBackend`；支持同一 `Runtime` 内按 Agent 与状态袋混配后端、多项目按 `domain_id` 共享数据库及 `list_messages(..., after_msg_id=...)` 游标分页。
+- `AgentConfig` 与 `PersistencePolicy`：提供框架级配置值对象，统一 `mount` / `create_agent` / `recover_agent` / `create_subagent` / `Workflow.create_agent` 的持久化路由、`flush_mode` 与 `provides` 入口，支持 4 级配置继承与 `ephemeral=True` 临时智能体。
+- `StateView` 隔离读与原位变异：`StateView.get(..., copy=True)` 返回隔离副本；`with state.mutate(key) as val:` 在单次提交内修改可变容器并在异常或并发冲突时丢弃。
+- `Plugin.start(runtime)` 异步启动钩子与日志插件转正（可插拔 `LogSink`）：`Plugin` 新增与 `shutdown()` 对称的 `async def start(runtime)`；日志插件由 `flowing._unstable.logging` 毕业迁入 `flowing.plugins.logging`（原路径保留过渡再导出并触发 `DeprecationWarning`），公开 `LogRecord` / `LogSink` / `log_sink_key` 及 `FileLogSink` / `DatabaseLogSink` / `ConsoleLogSink` / `StdlibLogSink` / `CompositeLogSink`。
+
+#### 变更
+
+- 持久化包与底层契约重构（不兼容）：`flowing.persistence` 由单文件拆分为子包，移除 `RecordStore` / `FileRecordStore`、`meta.json` 及 `core["agents"]`/`session_dirs`；消息树、活动头指针与序号统一由 `MessageStore.commit(MessageTreeCommit)` 原子托管；File 后端启动时显式识别旧 v1 目录布局并抛出 `FormatVersionError`。
+- `Runtime` 零持久化 IO 构造与两阶段启停（不兼容）：`Runtime.__init__` 不再执行持久化 IO，新增 `domain_id`、`await runtime.start()` / `async with Runtime(...)`、`set_domain_id` / `register_persistence_backend` / `set_pool_backend` 等启动前配置方法以及进程内 per-`agent_id` 生命周期互斥锁；`Runtime.install()` 须在 `start()` 之前调用（启动后调用抛 `RuntimeError`）；`launch()` 在复位 `@` 上下文前确保完成启动。
+- 命名状态袋异步注册与配置收口（不兼容）：`Agent.register_state` 与 `Runtime.register_state` 改为 `async def` 并支持按袋指定 `backend`；`create_agent` 移除顶层 `session_dir` 参数，改为通过 `agent_config=AgentConfig(session_dir=...)` 传入；`Agent._session_dir` 类型变为 `Path | None`。
+- 控制面与 `LoggingPlugin` 脱钩目录假设：`interfaces` 会话列表异步化并统一路由至 `MessageStore.stat()`；`LoggingPlugin` 经 `LogSink` 输出，不再要求 `agent._session_dir` 存在。
+
+#### 修复
+
+- `ProviderRegistry.aclose()` 改为逐实例隔离异常并尽力释放全部 Provider；File 后端原子替换增加 Windows `PermissionError` 有界退避重试；修复 `ephemeral` Agent 调用 `Agent.snapshot()` 因不在持久池中抛出 `KeyError` 的问题。
+
+#### 文档
+
+- 同步更新双语教程（`1-9` / `4-2` / `6-3`）、参考手册（`03-runtime-agent-management-and-resources`）、API 索引与 `docs/stubs/en/flowing/` 英文类型桩。
+
+详细变更和用法见 [v0.2.0 详情](changelogs/v0.2.0.md)。
+
+### English
+
+Overhaul persistence into a dual-plane multi-backend architecture (File v2, SQLite WAL, PostgreSQL, Memory, and Noop) with per-agent and per-state-bag heterogeneous routing and `domain_id` multi-domain isolation; introduce zero-persistence-IO `Runtime.__init__`, two-stage lifecycle startup, and async `Plugin.start()`; unify `AgentConfig` / `PersistencePolicy` and async state bag registration; graduate `LoggingPlugin` into `flowing.plugins.logging` with pluggable `LogSink` targets including `DatabaseLogSink`.
+
+#### Added
+
+- Multi-backend & heterogeneous persistence: split `flowing.persistence` into a package with `MessageStore`, `KvStore`, `PersistenceBackend`, and `BackendRegistry`, shipping `FilePersistenceBackend`, `SqlitePersistenceBackend` (zero-dependency WAL authoritative tables), `PostgresPersistenceBackend` (optional `flowing-agent[postgres]` extra with `JSONB`, `TIMESTAMPTZ`, `table_prefix`, and optional `flowing_message_events` audit table), `MemoryPersistenceBackend`, and `NoopPersistenceBackend`; supports per-agent and per-state-bag backend routing, multi-project `domain_id` isolation on shared databases, and `list_messages(..., after_msg_id=...)` cursor pagination.
+- `AgentConfig` and `PersistencePolicy`: unified framework-level configuration across `mount`, `create_agent`, `recover_agent`, `create_subagent`, and `Workflow.create_agent` with 4-level inheritance, `flush_mode`, `provides`, and `ephemeral=True` agents.
+- `StateView` isolated reads and in-place mutation: added `StateView.get(..., copy=True)` and `with state.mutate(key) as val:` with per-key revision conflict detection and rollback on exception.
+- `Plugin.start(runtime)` lifecycle hook and graduated `flowing.plugins.logging` with pluggable `LogSink`: added async `Plugin.start(runtime)` symmetric with `shutdown()`; graduated `LoggingPlugin` from `flowing._unstable.logging` to `flowing.plugins.logging` (keeping a deprecated transitional re-export), exposing `LogRecord`, `LogSink`, `log_sink_key`, and built-in `FileLogSink`, `DatabaseLogSink`, `ConsoleLogSink`, `StdlibLogSink`, and `CompositeLogSink`.
+
+#### Changed
+
+- Dual-plane persistence refactor (breaking): replaced `RecordStore` / `FileRecordStore`, per-directory `meta.json`, and `core["agents"]`/`session_dirs` with `MessageStore.commit(MessageTreeCommit)` (co-owning message tree, `current_head_id`, and `message_seq`) and `KvStore`; `FilePersistenceBackend` detects legacy v1 layouts on startup with `FormatVersionError`.
+- Zero-persistence-IO `Runtime.__init__` and two-stage startup (breaking): `Runtime.__init__` performs no persistence I/O; added `domain_id`, `await runtime.start()` / `async with Runtime(...)`, pre-start backend configuration setters, and per-`agent_id` lifecycle locks; `Runtime.install()` must now be called before `start()` (raises `RuntimeError` after startup); `launch()` ensures `await runtime.start()` completes before resetting `@`.
+- Async state bag registration and unified `agent_config` (breaking): converted `Agent.register_state` and `Runtime.register_state` to `async def` with per-bag `backend`; removed top-level `session_dir` from `create_agent` in favor of `agent_config=AgentConfig(session_dir=...)`; narrowed `Agent._session_dir` to `Path | None`.
+- Decoupled interfaces and `LoggingPlugin` from `session_dir`: made interface agent listing asynchronous via `MessageStore.stat()` and routed `LoggingPlugin` through `LogSink` so non-file and ephemeral agents log cleanly.
+
+#### Fixed
+
+- Isolated per-provider failures in `ProviderRegistry.aclose()`; added bounded `PermissionError` retries to File backend atomic replacement on Windows; fixed `Agent.snapshot()` raising `KeyError` for ephemeral agents absent from the persistent pool.
+
+#### Documentation
+
+- Updated bilingual tutorials (`1-9`, `4-2`, `6-3`), runtime reference (`03-runtime-agent-management-and-resources`), Sphinx API index, and English stubs under `docs/stubs/en/flowing/`.
+
+See [v0.2.0 details](changelogs/v0.2.0.md) for the detailed changes and usage.
+
 ## [0.1.4] - 2026-12-19
 
 ### 中文

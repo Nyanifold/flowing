@@ -1,6 +1,6 @@
 [project]
 name = "flowing-agent"
-version = "0.1.4"
+version = "0.2.0"
 description = "A lightweight, extensible, descriptive agent runtime framework"
 authors = [{ name = "Nyanifold" }]
 license = "MIT"
@@ -29,6 +29,11 @@ dependencies = [
     "prompt-toolkit>=3.0.53",
     "pydantic>=2.13.5",
     "ruamel-yaml>=0.19.1",
+]
+
+[project.optional-dependencies]
+postgres = [
+    "asyncpg>=0.29.0",
 ]
 
 [project.urls]
