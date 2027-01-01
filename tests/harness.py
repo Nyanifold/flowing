@@ -34,6 +34,15 @@ from flowing.message import Message, MessageKind, TextBlock, ToolCallBlock
 from flowing.model import ModelConfig
 from flowing.parsable import Parsable
 from flowing.paths import pascal_to_kebab
+from flowing.persistence import (
+    AgentConfig,
+    AgentPoolEntry,
+    BackendRegistry,
+    FilePersistenceBackend,
+    MemoryPersistenceBackend,
+    NoopPersistenceBackend,
+    PersistencePolicy,
+)
 from flowing.providers import FakeProvider, ProviderRegistry, ProviderResponse, Usage
 from flowing.runtime import Runtime
 
@@ -57,13 +66,54 @@ class HarnessRuntime(FakeRuntime):
         super().__init__(project_root, config=config)
         self._persist_dir = self.project_root / "sessions"
         self._persist_dir.mkdir(parents=True, exist_ok=True)
+        self._domain_id = "default"
+        self._backend_registry = BackendRegistry()
+        self._backend_registry.register("file", FilePersistenceBackend(self._persist_dir, name="file"))
+        self._backend_registry.register("memory", MemoryPersistenceBackend(name="memory"))
+        self._backend_registry.register("noop", NoopPersistenceBackend(name="noop"))
+        self._pool_backend_name = "file"
         self.provider_registry = ProviderRegistry({})
         self.tool_registry = ToolRegistryPlaceholder()
-        self._agent_pool: dict[str, dict[str, Any]] = {}
+        self._agent_pool: dict[str, AgentPoolEntry] = {}
         self._agent_classes: dict[str, type[Agent]] = {}
         self._model_tags_path: Path | None = None
         self._models_path: Path | None = None
         register_builtins(self)   # 内置 finish 工具
+
+    @property
+    def persist_dir(self) -> Path:
+        return self._persist_dir
+
+    def _get_pool_backend(self) -> Any:
+        return self._backend_registry.get(self._pool_backend_name)
+
+    def _has_node_or_pool_entry(self, node_id: str) -> bool:
+        return node_id in self._nodes or node_id in self._agent_pool
+
+    async def _teardown_workflow_child(self, child_id: str, child: Any) -> None:
+        if self._nodes.get(child_id) is child:
+            await child.destroy()
+        self._agent_pool.pop(child_id, None)
+
+    @staticmethod
+    def _lock_agent(agent_id: str) -> Any:
+        import contextlib
+
+        @contextlib.asynccontextmanager
+        async def _noop():
+            yield
+
+        return _noop()
+
+    async def shutdown(self) -> None:
+        for node_id, node in list(self._nodes.items()):
+            if node is self:
+                continue
+            try:
+                await node.destroy()
+            except Exception:
+                pass
+        await self._backend_registry.close()
 
     # -- 注册面 ------------------------------------------------------------
     def register_tool(self, tool: Any, *, name: str | None = None,
@@ -92,6 +142,7 @@ class HarnessRuntime(FakeRuntime):
         agent_type: str | type[Agent],
         *,
         parent_id: str | None = None,
+        agent_config: AgentConfig | None = None,
         session_dir: str | Path | None = None,
         model: ModelConfig | None = None,
         start_loop: bool = True,
@@ -100,24 +151,68 @@ class HarnessRuntime(FakeRuntime):
         cls = (self.get_agent_class(agent_type)
                if isinstance(agent_type, str) else agent_type)
         agent_id = f"agent-{secrets.token_hex(3)}"
+        policy = (
+            agent_config.resolved_persistence()
+            if agent_config is not None and agent_config.resolved_persistence() is not None
+            else PersistencePolicy(messages="file", state="file")
+        )
+        req_dir = agent_config.session_dir if (agent_config is not None and agent_config.session_dir is not None) else session_dir
+        flush_mode = agent_config.flush_mode if (agent_config is not None and agent_config.flush_mode is not None) else "write_behind"
+        file_backend = self._backend_registry.get("file")
+        assert isinstance(file_backend, FilePersistenceBackend)
+        uses_file = any(
+            isinstance(self._backend_registry.get(b), FilePersistenceBackend)
+            for b in (policy.messages, policy.state, policy.resolved_core())
+        )
+        location = file_backend.format_location(req_dir, agent_id) if uses_file else {}
+        resolved_dir = file_backend.resolve_session_dir(location, agent_id) if uses_file else None
+        type_str = (agent_type if isinstance(agent_type, str)
+                    else pascal_to_kebab(cls.__name__))
+
         inst = cls.__new__(cls)
         inst.node_id = agent_id
         inst.runtime = self
         inst._parent_id = parent_id or self.node_id
-        inst._session_dir = (Path(session_dir) if session_dir is not None
-                             else self._persist_dir / agent_id)
-        inst._session_dir.mkdir(parents=True, exist_ok=True)
+        inst._agent_type = type_str
+        inst._persistence_policy = policy
+        inst._flush_mode = flush_mode
+        inst._storage_location = dict(location)
+        inst._session_dir = resolved_dir
+        inst._bound_named_states = {}
         inst.__init__()
+        # 仅在新建（未传入既有 tree.jsonl 目录）时初始化；测试传 session_dir 模拟恢复时跳过
+        tree_file = resolved_dir / "tree.jsonl" if resolved_dir is not None else None
+        is_reopen = tree_file is not None and tree_file.exists()
+        if not is_reopen:
+            await inst._tree_store.initialize()
+        if agent_config is not None and agent_config.provides:
+            for k, v in agent_config.provides.items():
+                inst.provide(k, v)
         await inst.setup(**setup_kwargs)
         inst.model = model or ModelConfig(
             model="fake-model", provider="fake",
             context_window=100000, max_output_tokens=4096)
-        self._agent_pool[agent_id] = {
-            "agent_type": (agent_type if isinstance(agent_type, str)
-                           else pascal_to_kebab(cls.__name__)),
-            "session_dir": str(inst._session_dir),
-            "args": dict(setup_kwargs),
-        }
+        if not policy.ephemeral and not is_reopen:
+            entry = AgentPoolEntry(
+                agent_id=agent_id,
+                agent_type=type_str,
+                parent_agent_id=inst._parent_id,
+                created_at="2026-01-01T00:00:00+00:00",
+                args=dict(setup_kwargs),
+                persistence=policy,
+                status="active",
+                named_states=dict(inst._state_bag_backends),
+                backend_identities={},
+                location=dict(location),
+            )
+            pool_backend = self._get_pool_backend()
+            try:
+                await pool_backend.reserve_agent_entry(entry)
+                await pool_backend.publish_agent_entry(agent_id)
+                self._agent_pool[agent_id] = entry
+            except FileExistsError:
+                # HarnessRuntime 测试复用已有 session_dir 时跳过重复占坑
+                pass
         self._nodes[agent_id] = inst
         if start_loop:
             inst._loop_task = asyncio.create_task(inst._work_loop())
@@ -230,6 +325,7 @@ def make_runtime(
             else (root / ".flowing" if persist else None)),
     )
     if models:
+        root.mkdir(parents=True, exist_ok=True)
         (root / "models.yaml").write_text(
             "fake:\n  provider: fake\n  model: fake-model\n"
             "  context_window: 100000\n  max_output_tokens: 4096\n",
@@ -251,20 +347,29 @@ def add_fake_provider(runtime: Any, name: str = "fake") -> FakeProvider:
 
 
 class PluginStub:
-    """最小插件桩（以 ``name`` / ``dependencies`` / ``install`` / ``shutdown``
-    四面驱动 Plugin 协议；``on_install`` / ``on_shutdown`` 回调注入行为）。"""
+    """最小插件桩（以 ``name`` / ``dependencies`` / ``install`` / ``start`` / ``shutdown``
+    驱动 Plugin 协议）。"""
 
     def __init__(self, name: str, dependencies: list[str] | None = None,
-                 on_install=None, on_shutdown=None) -> None:
+                 on_install=None, on_start=None, on_shutdown=None) -> None:
         self.name = name
         self.dependencies = list(dependencies or [])
         self._on_install = on_install
+        self._on_start = on_start
         self._on_shutdown = on_shutdown
 
     def install(self, runtime: Any) -> None:
         if self._on_install is not None:
             self._on_install(runtime)
 
+    async def start(self, runtime: Any) -> None:
+        if self._on_start is not None:
+            res = self._on_start(runtime)
+            if asyncio.iscoroutine(res):
+                await res
+
     async def shutdown(self) -> None:
         if self._on_shutdown is not None:
-            self._on_shutdown()
+            res = self._on_shutdown()
+            if asyncio.iscoroutine(res):
+                await res

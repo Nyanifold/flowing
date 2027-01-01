@@ -136,6 +136,7 @@ async def main(persist: str | None = None, scenario: str = "ok") -> Runtime:
     runtime.register_agent_type(RootAgent, name="root")
     if scenario == "tool":
         runtime.register_tool(Echo())
+    await runtime.start()
     if not runtime._agent_pool:
         # 项目策略：仅全新项目建根；有盘上记录时不重复建（重启身份连续，
         # 池回退恢复是 repl 启动段的职责）

@@ -54,4 +54,4 @@ def test_snapshot_audit():
     out = read("demo_output.txt")
     seg = out.split("== ④")[1]
     assert "config_overrides={'agent.timeout': 90}" in seg
-    assert "_unstable.logging" in seg, "_unstable boundary statement"
+    assert "plugins.logging" in seg, "built-in logging plugin reference"

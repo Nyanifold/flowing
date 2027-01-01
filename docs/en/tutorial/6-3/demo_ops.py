@@ -48,7 +48,7 @@ async def main() -> None:
     print(f"   nodes={sorted(snap.nodes)}")
     print(f"   config_overrides={snap.config_overrides}")
     print("   crash drill (kill -9 → restart recovery) is covered in 4-1; "
-          "the log-persistence plugin lives in flowing._unstable.logging (format not frozen, do not depend on it)")
+          "the logging plugin lives in flowing.plugins.logging (via pluggable LogSink targets)")
     await runtime.shutdown()
 
 

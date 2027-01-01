@@ -207,7 +207,7 @@ Provided values do not automatically enter history, model context, or persistent
 | Live services or heavy resources shared within Runtime | Resource |
 | Application-level progress that Runtime must persist | Runtime state views |
 
-`runtime.state` is the default Runtime state view. `register_state(namespace)` provides independent namespaces. These views share Agent state semantics for JSON values, idempotent registration, and writes.
+`runtime.state` is the default Runtime state view. `await runtime.register_state(namespace, backend=...)` provides independent namespaces routed to any registered persistence backend (plugins register them inside `async def start(self, runtime)`). State views support value-semantic writes, `get(key, copy=True)` snapshots, and `with state.mutate(key) as val:` for nested containers.
 
 (runtime-model-settings)=
 ## Selecting configuration sources for a Runtime

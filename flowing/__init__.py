@@ -10,8 +10,9 @@ Flowing 的核心立场是“框架只提供机制，不提供策略”。包结
   ``hooks`` / ``lists`` / ``errors`` /
   ``snapshot`` / ``providers`` / ``persistence`` / ``parser`` / ``paths`` /
   ``provide`` / ``compiler`` —— 本模块顶层导出其中面向日常使用的符号。
-- **内置扩展**：``flowing.plugins``（``skills`` / ``comm`` / ``cron`` /
-  ``workflow`` / ``clipboard``）——随包发布、显式 ``runtime.install(...)`` 启用。
+- **内置扩展**：``flowing.plugins``（``skills`` / ``comm`` / ``peers`` /
+  ``cron`` / ``workflow`` / ``clipboard`` / ``logging``）——随包发布、显式
+  ``runtime.install(...)`` 启用。
 - **应用层**：``flowing.composables``（以 ``use_xxx(agent, ...)`` 函数向
   Agent 装配应用逻辑与策略）。
 
@@ -91,6 +92,7 @@ from flowing.model import (
 )
 from flowing.params import ConfigKey, InjectionKey
 from flowing.parsable import PENDING, Parsable
+from flowing.persistence import AgentConfig, PersistencePolicy
 from flowing.plugins import Plugin
 from flowing.provide import ProvideNode
 from flowing.providers import (
@@ -123,6 +125,7 @@ from flowing.tool import (
 
 __all__ = [
     "Agent",
+    "AgentConfig",
     "AgentRegistry",
     "Audio",
     "CancelContext",
@@ -151,6 +154,7 @@ __all__ = [
     "ModelConfig",
     "PENDING",
     "Parsable",
+    "PersistencePolicy",
     "Plugin",
     "PromptBlock",
     "PromptBlockList",

@@ -1768,26 +1768,105 @@ class MessageChain:
            :meth:`remove`、:meth:`reparent`、
            :meth:`flowing.agent.Agent.fork`。
         """
-        # 宿主 Agent 引用见类 docstring ``_agent`` 字段；op 经其
-        # _persist_message / _persist_tree_record 同步提交（write-behind 排队即返）。
+        # 宿主 Agent 引用见类 docstring ``_agent`` 字段；经 _commit_tree 原子提交。
+        from flowing.persistence.contracts import (
+            UNSET,
+            AppendMessageOp,
+            MessageTreeCommit,
+            MoveMessageOp,
+        )
+
         if after_id not in self._agent._messages:
             raise KeyError(after_id)
+        prev_seq = self._agent._message_seq
+        prev_id = msg.id
+        prev_parent = msg.parent_id
         if msg.id is None:
             msg.id = self._agent._next_message_id()   # 未显式指定 → 属主 Agent 铸造自增 id
         if msg.id in self._agent._messages:
+            self._agent._message_seq = prev_seq
+            msg.id = prev_id
             raise ValueError(msg.id)
-        rehung: list[str] = []
-        for child in self._agent._messages.values():
-            # 邻接调整：after_id 既有直接子消息重挂到新消息之下（各自子树随之整体移动）
-            if child.parent_id == after_id:
-                child.parent_id = msg.id
-                rehung.append(child.id)
+        rehung: list[str] = [
+            child.id for child in self._agent._messages.values()
+            if child.parent_id == after_id
+        ]
         msg.parent_id = after_id
+        ops = (
+            AppendMessageOp(msg),
+            *(MoveMessageOp(cid, msg.id) for cid in rehung),
+        )
+        try:
+            self._agent._commit_tree(
+                MessageTreeCommit(
+                    ops=ops,
+                    head=UNSET,
+                    message_seq=self._agent._message_seq,
+                )
+            )
+        except Exception:
+            self._agent._message_seq = prev_seq
+            msg.id = prev_id
+            msg.parent_id = prev_parent
+            raise
+        for cid in rehung:
+            self._agent._messages[cid].parent_id = msg.id
         self._agent._messages[msg.id] = msg
-        self._agent._persist_message(msg)   # 新消息行（同步提交）
-        for cid in rehung:   # 邻接调整：每个被重挂的子消息一条 move 变更行
-            self._agent._persist_tree_record(
-                {"type": "move", "id": cid, "parent_id": msg.id})
+        return msg.id
+
+    def _insert_with_head(
+        self,
+        after_id: str,
+        msg: Message,
+        *,
+        new_head: Any,
+    ) -> str:
+        """内部原子插入并同步推进 head（用于孤立 tool_call 封闭等场景）。"""
+        from flowing.persistence.contracts import (
+            UNSET,
+            AppendMessageOp,
+            MessageTreeCommit,
+            MoveMessageOp,
+        )
+
+        if after_id not in self._agent._messages:
+            raise KeyError(after_id)
+        prev_seq = self._agent._message_seq
+        prev_id = msg.id
+        prev_parent = msg.parent_id
+        if msg.id is None:
+            msg.id = self._agent._next_message_id()
+        if msg.id in self._agent._messages:
+            self._agent._message_seq = prev_seq
+            msg.id = prev_id
+            raise ValueError(msg.id)
+        rehung = [
+            child.id for child in self._agent._messages.values()
+            if child.parent_id == after_id
+        ]
+        msg.parent_id = after_id
+        ops = (
+            AppendMessageOp(msg),
+            *(MoveMessageOp(cid, msg.id) for cid in rehung),
+        )
+        try:
+            self._agent._commit_tree(
+                MessageTreeCommit(
+                    ops=ops,
+                    head=new_head,
+                    message_seq=self._agent._message_seq,
+                )
+            )
+        except Exception:
+            self._agent._message_seq = prev_seq
+            msg.id = prev_id
+            msg.parent_id = prev_parent
+            raise
+        for cid in rehung:
+            self._agent._messages[cid].parent_id = msg.id
+        self._agent._messages[msg.id] = msg
+        if new_head is not UNSET:
+            self._agent._current_head_id = new_head
         return msg.id
 
     def branch(self, parent_id: str | None, msg: Message) -> str:
@@ -1827,16 +1906,38 @@ class MessageChain:
            :meth:`flowing.agent.Agent.fork` （切到新分支 / 新根的视角操作
            ——fork 只切视角，从不创建节点）。
         """
-        # 宿主 Agent 引用见类 docstring ``_agent`` 字段。
+        from flowing.persistence.contracts import (
+            UNSET,
+            AppendMessageOp,
+            MessageTreeCommit,
+        )
+
         if parent_id is not None and parent_id not in self._agent._messages:
             raise KeyError(parent_id)
+        prev_seq = self._agent._message_seq
+        prev_id = msg.id
+        prev_parent = msg.parent_id
         if msg.id is None:
             msg.id = self._agent._next_message_id()   # 未显式指定 → 属主 Agent 铸造自增 id
         if msg.id in self._agent._messages:
+            self._agent._message_seq = prev_seq
+            msg.id = prev_id
             raise ValueError(msg.id)
         msg.parent_id = parent_id   # None = 开新根（森林模型）
+        try:
+            self._agent._commit_tree(
+                MessageTreeCommit(
+                    ops=(AppendMessageOp(msg),),
+                    head=UNSET,
+                    message_seq=self._agent._message_seq,
+                )
+            )
+        except Exception:
+            self._agent._message_seq = prev_seq
+            msg.id = prev_id
+            msg.parent_id = prev_parent
+            raise
         self._agent._messages[msg.id] = msg
-        self._agent._persist_message(msg)   # 仅新消息行，无邻接调整（同步提交）
         return msg.id
 
     def remove(self, msg_id: str) -> None:
@@ -1848,166 +1949,150 @@ class MessageChain:
         的邻接调整对称）：先把该消息的**直接子消息**
         的 ``parent_id`` 改为被删消息的亲节点（``None`` = 提升为新根）——
         各自子树随之整体移动，链保持连续、不留孤儿；每个被重挂的直接子
-        写一条 ``move`` 变更行（同步落盘，恢复按行序应用，含提升为根）。
-        最后移除该节点内存项并提交墓碑变更行
-        （``{"type": "tombstone", "id": ...}``）；物理删除延迟到压缩期。
+        的 move 与本节点的 tombstone 打包为单次原子 ``MessageTreeCommit`` 落盘。
 
         .. rubric:: 行为要点
 
         - 只删除该节点本身——子树不随删（被删消息的**直接子**被重挂，
           它们的后代不动）；需要整棵删除时，先 :meth:`reparent` 子树到
           别处、或逐条 ``remove``。
-        - 重挂目标 = 被删消息的亲节点：删除**尾部消息**是纯截断语义
-          （无子，不产生 move）；删除**中间消息**由“逐行重写”降为
-          “N 条 move + 1 条 tombstone”，运行期 O(子数)。
         - 对不存在的 id 抛 ``KeyError`` （重复删除不是静默成功）。
         - 不移动 ``current_head_id``；删除 head 上溯路径上的消息属于调用
           方责任。需要“删除当前 head 并回退到亲节点”时，请使用
           ``Agent.remove`` / ``Agent.pop`` （Agent 层负责 head 维护）。
-        - **配对警示**：删除一条 TOOL 结果消息或含 ``ToolCallBlock`` 的
-          PROVIDER 消息会重新打开配对（tool_call 与结果不再 1:1）——树内
-          成对是不变量，本方法不自动封闭；调用方须随后自行补封闭（如
-          再 ``insert`` 一条结果消息），否则装配的配对断言
-          （``UnpairedToolCallError``）会响亮失败。
 
         :raises KeyError: ``msg_id`` 不存在于消息树（或已被删除）。
 
         .. seealso::
            :meth:`reparent`、:meth:`insert`。
         """
-        # 宿主 Agent 引用见类 docstring ``_agent`` 字段。
+        from flowing.persistence.contracts import UNSET
+
+        self._remove_with_head(msg_id, new_head=UNSET)
+
+    def _remove_with_head(self, msg_id: str, *, new_head: Any) -> None:
+        """内部原子删除（同批次可选更新 ``head``，杜绝悬空 head）。"""
+        from flowing.persistence.contracts import (
+            UNSET,
+            MessageTreeCommit,
+            MoveMessageOp,
+            TombstoneOp,
+        )
+
         if msg_id not in self._agent._messages:
             raise KeyError(msg_id)
         removed = self._agent._messages[msg_id]
         parent = removed.parent_id
-        # 邻接保持（与 insert 对称）：直接子重挂到被删消息的亲节点
-        rehung = [cid for cid, cm in self._agent._messages.items()
-                  if cm.parent_id == msg_id]
+        rehung = [
+            cid for cid, cm in self._agent._messages.items()
+            if cm.parent_id == msg_id
+        ]
+        ops = (
+            *(MoveMessageOp(cid, parent) for cid in rehung),
+            TombstoneOp(msg_id),
+        )
+        self._agent._commit_tree(MessageTreeCommit(ops=ops, head=new_head))
         for cid in rehung:
             self._agent._messages[cid].parent_id = parent
-            self._agent._persist_tree_record(
-                {"type": "move", "id": cid, "parent_id": parent})   # move 变更行（同步提交）
-        del self._agent._messages[msg_id]  # 内存链移除本节点（子树不级联：只删本节点）
-        self._agent._persist_tree_record(
-            {"type": "tombstone", "id": msg_id})   # 墓碑行（同步提交）
+        del self._agent._messages[msg_id]
+        if new_head is not UNSET:
+            self._agent._current_head_id = new_head
 
     def remove_by_tags(self, tags: set[str]) -> int:
-        """按 tags 过滤批量删除（recap / reminder 等临时注入的擦除入口）。
+        """按 tags 过滤批量删除（recap / reminder 等临时注入的擦除入口）。"""
+        from flowing.persistence.contracts import UNSET
 
-        .. rubric:: 功能介绍
+        return self._remove_by_tags_with_head(tags, new_head=UNSET)
 
-        遍历消息树，删除满足以下任一条件的消息，逐条走 :meth:`remove`
-        （内存移除 + 墓碑行），返回删除条数：
+    def _remove_by_tags_with_head(
+        self,
+        tags: set[str],
+        *,
+        compute_head: bool = False,
+        new_head: Any = None,
+    ) -> int:
+        """按 tags 单次原子批删（可选同步维护 ``current_head_id``）。"""
+        from flowing.persistence.contracts import (
+            UNSET,
+            MessageTreeCommit,
+            MoveMessageOp,
+            TombstoneOp,
+        )
 
-        - 消息自身 ``Message.tags`` 与给定 ``tags`` 相交；
-        - 消息任一 ``content`` block 的 ``tags`` 与给定 ``tags`` 相交。
-
-        支撑“临时注入、响应后清洗”场景：``after_turn`` 钩子内按 tags
-        擦除本回合附加的提醒消息，保证不累积到后续轮次。
-
-        .. rubric:: 行为要点
-
-        - 匹配：以上两条规则任一命中即删除；``tags`` 为空集 → 不删任何
-          消息（返回 0）。
-        - **删除顺序 = 消息链线性顺序从后往前**：按消息产生序
-          （``_messages`` 键序，父恒先于子产生）逆序逐条
-          :meth:`remove`——子先删、父后删。这样删除父节点时其后代中的
-          待删者已清除，只需把幸存的直接子重挂到父节点的亲节点（一步到
-          位、无中间挪动），与 :meth:`remove` 的邻接保持语义一致。
-        - 逐条 :meth:`remove`：只删本节点（不级联子树）+ 墓碑行 + 直接
-          子自动重挂（每个重挂子一条 move 行）；本方法只遍历现存消息，
-          天然不会因 id 不存在抛 ``KeyError``。
-        - 不直接移动 ``current_head_id``；若按 tags 删除的消息中包含当前
-          head，调用方应使用 ``Agent.remove_by_tags`` （Agent 层负责 head
-          维护）。不触碰 ``pending_messages`` （本方法作用于已挂树的消息）。
-
-        :return: 删除的消息条数。
-
-        .. seealso::
-           :meth:`remove`、:meth:`flowing.agent.Agent.remove_by_tags`。
-        """
         if not tags:
             return 0
-        to_remove = []
+        to_remove: list[str] = []
         for mid, m in self._agent._messages.items():
             msg_tags = m.tags if isinstance(m.tags, (list, tuple, set)) else []
             if (set(msg_tags) & tags) or any(
                 set(getattr(b, "tags", None) or []) & tags for b in m.content
             ):
                 to_remove.append(mid)
-        # 从后往前（子先删、父后删）：父恒先于子产生 → 逆产生序即“链尾向根”
+        if not to_remove:
+            return 0
+
+        # 预模拟逆序删除的亲代指针变化，打包为单次原子 MessageTreeCommit
+        sim_parents: dict[str, str | None] = {
+            mid: m.parent_id for mid, m in self._agent._messages.items()
+        }
+        ops: list[Any] = []
         for mid in reversed(to_remove):
-            self.remove(mid)
+            parent = sim_parents[mid]
+            for cid, cparent in list(sim_parents.items()):
+                if cid != mid and cparent == mid:
+                    sim_parents[cid] = parent
+                    ops.append(MoveMessageOp(cid, parent))
+            del sim_parents[mid]
+            ops.append(TombstoneOp(mid))
+
+        target_head: Any = UNSET
+        if compute_head:
+            head_id = self._agent._current_head_id
+            if head_id is not None and head_id not in sim_parents:
+                cursor: str | None = head_id
+                found: str | None = None
+                while cursor is not None:
+                    if cursor in sim_parents:
+                        found = cursor
+                        break
+                    m_obj = self._agent._messages.get(cursor)
+                    cursor = m_obj.parent_id if m_obj is not None else None
+                target_head = found
+        elif new_head is not UNSET:
+            target_head = new_head
+
+        self._agent._commit_tree(MessageTreeCommit(ops=tuple(ops), head=target_head))
+        # 入队成功后应用内存变更
+        for mid in to_remove:
+            self._agent._messages.pop(mid, None)
+        for cid, new_parent in sim_parents.items():
+            self._agent._messages[cid].parent_id = new_parent
+        if target_head is not UNSET:
+            self._agent._current_head_id = target_head
         return len(to_remove)
 
     def update(self, msg_id: str, content: list[ContentBlock]) -> None:
-        """单条改：仅替换消息内容，不动链。
+        """单条改：仅替换消息内容，不动链。"""
+        from flowing.persistence.contracts import (
+            MessageTreeCommit,
+            UpdateContentOp,
+        )
 
-        .. rubric:: 功能介绍
-
-        替换 ``msg_id`` 的 ``content`` 列表（如编辑历史中的一条用户消息、
-        修正一条 SYSTEM 注入）；``parent_id`` / ``kind`` / ``id`` 等其余
-        字段不变，前后邻接不变。
-
-        .. rubric:: 行为要点
-
-        - 运行期副作用：改内存 + append update 变更记录；压缩期随尾部
-          重写固化。
-        - 不允许改 ``kind`` / ``parent_id`` （改结构用 :meth:`reparent`，
-          改身份等于删除 + 插入的组合）；不递归校验新 content 的合法性
-          （block 排列合法性是 adapter 组装时的职责）。
-        - 更新一条 PROVIDER 消息的 content 不会自动重算 ``turn_end``
-          ——``turn_end`` 是写入时的边界事实，调用方需自行保持一致。
-
-        :raises KeyError: ``msg_id`` 不存在于消息树。
-
-        .. seealso::
-           :meth:`remove`、:meth:`reparent`。
-        """
-        # 宿主 Agent 引用见类 docstring ``_agent`` 字段。
         if msg_id not in self._agent._messages:
             raise KeyError(msg_id)
-        self._agent._messages[msg_id].content = content  # 仅替换内容，不动链
-        # update 变更行（同步提交）；压缩期固化。content 序列化为行内
-        # content 项形态，保证 JSON 可落盘
-        self._agent._persist_tree_record(
-            {"type": "update", "id": msg_id,
-             "content": [_block_to_record(b) for b in content]})
+        new_content = list(content)
+        self._agent._commit_tree(
+            MessageTreeCommit(ops=(UpdateContentOp(msg_id=msg_id, content=tuple(new_content)),))
+        )
+        self._agent._messages[msg_id].content = new_content
 
     def reparent(self, msg_id: str, *, to: str) -> None:
-        """子树重连：改 ``msg_id`` 的 ``parent_id``，整个子树随之移动。
+        """子树重连：改 ``msg_id`` 的 ``parent_id``，整个子树随之移动。"""
+        from flowing.persistence.contracts import (
+            MessageTreeCommit,
+            MoveMessageOp,
+        )
 
-        .. rubric:: 功能介绍
-
-        “单点 op，子树效应”——只改目标消息一个字段，其后代链不变，整个
-        子树自然跟着走。是五 op 中唯一能移动既有结构的 op：分支迁移、
-        删除前的子树保全、压缩摘要分支的挂接都经它完成。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            # 把 m8 分支整体挂到 m3 之下
-            agent.chain.reparent("m8", to="m3")
-
-        .. rubric:: 行为要点
-
-        - 前置条件：``msg_id`` 与 ``to`` 均在树中存在；``to`` 不是
-          ``msg_id`` 自身或其后代（防环）。
-        - 后置条件：``msg_id.parent_id == to``；其后代的 ``parent_id``
-          不变；append move 变更记录。
-        - 边缘情况：重连根消息（``parent_id=None`` 者）等价于把整棵树挂
-          为新子树——规约不禁止，但调用方应明确自己在做什么。
-        - 不移动 ``current_head_id``；不复制子树（移动语义，非拷贝）。
-
-        :raises KeyError: ``msg_id`` 或 ``to`` 不存在于消息树。
-        :raises ValueError: ``to`` 是 ``msg_id`` 自身或其后代（会成环）。
-
-        .. seealso::
-           :meth:`remove` （删除前保全子树的定式）、:meth:`insert`、
-           :meth:`flowing.agent.Agent.fork`。
-        """
-        # 宿主 Agent 引用见类 docstring ``_agent`` 字段。
         if msg_id not in self._agent._messages:
             raise KeyError(msg_id)
         if to not in self._agent._messages:
@@ -2016,11 +2101,10 @@ class MessageChain:
             raise ValueError(to)
         ancestor = self._agent._messages[to]
         while ancestor.parent_id is not None:
-            # 防环：上溯 to 的祖先链，若经过 msg_id 则 to 是其后代
             if ancestor.parent_id == msg_id:
                 raise ValueError(to)
             ancestor = self._agent._messages[ancestor.parent_id]
-        self._agent._messages[msg_id].parent_id = to  # 单点改链，整个子树随之移动
-        self._agent._persist_tree_record(
-            {"type": "move", "id": msg_id,
-             "parent_id": to})   # move 变更行（同步提交）
+        self._agent._commit_tree(
+            MessageTreeCommit(ops=(MoveMessageOp(msg_id=msg_id, parent_id=to),))
+        )
+        self._agent._messages[msg_id].parent_id = to

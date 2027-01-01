@@ -48,7 +48,7 @@ async def main() -> None:
     print(f"   nodes={sorted(snap.nodes)}")
     print(f"   config_overrides={snap.config_overrides}")
     print("   崩溃演练（kill -9 → 重启恢复）见 4-1；"
-          "日志落盘插件在 flowing._unstable.logging（格式不冻结，勿依赖）")
+          "日志插件位于 flowing.plugins.logging（经可插拔 LogSink 输出）")
     await runtime.shutdown()
 
 

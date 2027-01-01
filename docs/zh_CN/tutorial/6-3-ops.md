@@ -15,7 +15,7 @@
 | 配置文件优先级 | 模型三文件的定位顺序：`FLOWING_PROVIDERS_PATH` / `FLOWING_MODELS_PATH` / `FLOWING_MODEL_TAGS` 环境变量 > 默认用户配置位置；`set_providers` 等在 mount 前编程覆盖 |
 | 遗忘三档 | destroy（丢实例留记录）→ archive（名录移除、文件留档）→ 物理删除（框架不提供） |
 | `archive_orphans()` | 归档 parent 悬空的池条目（崩溃遗留的孤儿） |
-| `_unstable` | 实验命名空间：功能确定但接口 / 格式不冻结，任何版本可改可删，下游禁止依赖 |
+| `LoggingPlugin` | 内置钩子链路日志插件（`flowing.plugins.logging`），经可插拔 `LogSink` 输出结构化观测日志，与持久化存储解耦 |
 
 ## 目标
 
@@ -55,9 +55,7 @@ set_config 覆盖层（进程级，最优先）
 
 ### 观测与日志
 
-`snapshot()` 两级拉取（4-8）：运行时观测的最稳入口。结构化日志落盘
-仍属实验性功能——**边界声明**：`_unstable` 不属跨版本稳
-定契约，格式可能变化，下游发布物禁止依赖。
+`snapshot()` 两级拉取（4-8）是运行时状态审计的主通道；结构化钩子链路日志由内置插件 `flowing.plugins.logging`（`LoggingPlugin` + `use_logging`）提供，支持通过 `FileLogSink` / `DatabaseLogSink` / `ConsoleLogSink` / `StdlibLogSink` 等单向 `LogSink` 输出，故障域与核心持久化隔离。
 
 ## 本篇不覆盖
 
@@ -86,7 +84,7 @@ $ uv run python demo_ops.py
 == ④ snapshot 审计 ==
    nodes=['agent-main', 'runtime-0']
    config_overrides={'agent.timeout': 90}
-   崩溃演练（kill -9 → 重启恢复）见 4-1；结构化日志仍为实验性功能，格式尚未冻结
+   崩溃演练（kill -9 → 重启恢复）见 4-1；结构化日志插件位于 flowing.plugins.logging（经可插拔 LogSink 输出）
 ```
 
 崩溃演练（kill -9 → 重启恢复 → 半截 turn 重放）见 [4-1](4-1-core-state-and-message-persistence.md)
@@ -214,7 +212,7 @@ async def main() -> None:
     print(f"   nodes={sorted(snapshot.nodes)}")
     print(f"   config_overrides={snapshot.config_overrides}")
     print("   崩溃演练（kill -9 → 重启恢复）见 4-1；"
-          "结构化日志仍为实验性功能，格式尚未冻结")
+          "结构化日志插件位于 flowing.plugins.logging（经可插拔 LogSink 输出）")
     await runtime.shutdown()
 
 
@@ -231,4 +229,4 @@ asyncio.run(main())
 2. 模型三文件的位置可由环境变量重定向，也可在程序中覆盖；
 3. 遗忘三档：destroy / archive /（物理删除归应用层）；孤儿用
    `archive_orphans()`；
-4. snapshot 是观测主通道；`_unstable` 的边界声明务必遵守。
+4. `snapshot()` 是状态观测主通道；结构化钩子日志使用内置插件 `flowing.plugins.logging`。

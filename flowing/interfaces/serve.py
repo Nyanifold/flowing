@@ -344,7 +344,7 @@ def _inspect_agent_debug(
     return {
         "meta": {
             "agent_id": agent.node_id,
-            "agent_type": agent.runtime._agent_pool.get(agent.node_id, {}).get("agent_type"),
+            "agent_type": getattr(agent, "_agent_type", None),
             "head": agent.current_head_id,
             "busy": agent.current_turn is not None,
             "paused": bool(agent.paused),
@@ -539,15 +539,14 @@ def _build_app(
                 return _error(400, "active query must be true or false", code="invalid_query")
         # 名录懒读共享辅助（与 repl /agents 同口径）；mtime 转 ISO 字符串输出
         items = []
-        for rec in _list_agent_records(runtime):
+        for rec in await _list_agent_records(runtime):
             if want_active is not None and bool(rec["active"]) is not want_active:
                 continue
-            pool_meta = runtime._agent_pool.get(rec["agent_id"], {})
             items.append({
                 "agent_id": rec["agent_id"],
                 "agent_type": rec["agent_type"],
                 "parent_agent_id": rec["parent_agent_id"],
-                "name": pool_meta.get("name"),
+                "name": runtime._agent_display_names.get(rec["agent_id"]),
                 "created_at": rec["created_at"],
                 "active": rec["active"],
                 "last_reply": rec["last_reply"],
@@ -1083,9 +1082,8 @@ def _build_app(
         name = body.get("name") if isinstance(body, dict) else None
         if name is not None and not isinstance(name, str):
             return _error(400, "name must be a string", code="invalid_name")
-        meta = runtime._agent_pool.setdefault(agent.node_id, {})
-        meta["name"] = name
-        return _json({"agent_id": agent.node_id, "name": meta.get("name")})
+        runtime._agent_display_names[agent.node_id] = name
+        return _json({"agent_id": agent.node_id, "name": runtime._agent_display_names.get(agent.node_id)})
 
     async def _commands(request: web.Request) -> web.Response:
         return _json(command_specs())

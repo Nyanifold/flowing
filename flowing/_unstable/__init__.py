@@ -24,7 +24,8 @@
 - 本包模块的持久化产物（如日志文件）不构成恢复依赖——框架任何恢复
   路径不得读取 ``_unstable`` 设施写出的文件。
 
-当前内容：:mod:`flowing._unstable.logging` （钩子链路日志插件）。
+当前内容：暂无活跃实验模块（原 :mod:`flowing._unstable.logging` 已毕业迁入
+:mod:`flowing.plugins.logging`，本包仅保留过渡 re-export）。
 """
 
 __all__: list[str]

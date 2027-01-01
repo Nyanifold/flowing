@@ -9,7 +9,7 @@ async def main() -> Runtime:
     runtime.set_models("@/models.yaml")
     runtime.set_model_tags("@/model-tags.yaml")
     # Runtime 级全局命名袋：跨 Agent 共享的持久化状态（挂持久化根 app.jsonl）
-    app = runtime.register_state("app")
+    app = await runtime.register_state("app")
     app["boots"] = app.get("boots", 0) + 1   # 每次进程启动 +1（恢复语义：持久值优先）
     await runtime.mount("@/root.fya", agent_id="agent-main")
     return runtime

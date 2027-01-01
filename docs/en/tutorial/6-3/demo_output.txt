@@ -13,4 +13,4 @@
 == ④ Snapshot audit ==
    nodes=['agent-main', 'runtime-0']
    config_overrides={'agent.timeout': 90}
-   crash drill (kill -9 → restart recovery) is covered in 4-1; the log-persistence plugin lives in flowing._unstable.logging (format not frozen, do not depend on it)
+   crash drill (kill -9 → restart recovery) is covered in 4-1; the logging plugin lives in flowing.plugins.logging (via pluggable LogSink targets)

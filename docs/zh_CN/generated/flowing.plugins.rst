@@ -1,4 +1,4 @@
-flowing.plugins
+﻿flowing.plugins
 ===============
 
 .. automodule:: flowing.plugins
@@ -15,6 +15,7 @@ flowing.plugins
    clipboard
    comm
    cron
+   logging
    peers
    skills
    workflow

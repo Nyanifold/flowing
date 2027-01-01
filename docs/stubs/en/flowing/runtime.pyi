@@ -384,10 +384,12 @@ class Runtime(ProvideNode):
 
         .. rubric:: Behavior notes
 
-        - Install all plugins before the first ``mount``, ``create_agent``, or
-          ``recover_agent`` when their registrations must be available during
-          Agent setup. Installing later is allowed, but already created Agents
-          do not receive the late plugin's capabilities retroactively.
+        - All plugins must be installed before ``await runtime.start()``
+          begins (and therefore before the first ``mount``, ``create_agent``,
+          or ``recover_agent``). Calling ``install()`` once startup has begun
+          or completed raises ``RuntimeError``, guaranteeing that every
+          plugin's ``async def start(runtime)`` hook runs in installation
+          order.
         - Registering the same provided key again replaces its value.
         - After each installation, the current dependency graph is checked.
           A cycle raises ``DependencyError``; a missing dependency emits a
@@ -399,6 +401,8 @@ class Runtime(ProvideNode):
           a duplicate name raises ``ValueError``.
 
         :param plugins: Plugin instances to install, in installation order.
+        :raises RuntimeError: If called after ``Runtime.start()`` has begun
+            or completed.
         :raises flowing.errors.ConfigNamespaceConflictError: If a plugin
             registers a configuration namespace that is already occupied.
         :raises flowing.errors.DependencyError: If installation creates a

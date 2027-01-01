@@ -154,6 +154,7 @@ async def test_t04_lazy_instantiation(fixtures_dir, monkeypatch, tmp_path):
     """T04：Runtime 构造只建候选清单不实例化；get("x") 后仅 "x" 一个实例。"""
     import flowing
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-a")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-b")
     providers_yaml = fixtures_dir / "providers" / "providers.yaml"

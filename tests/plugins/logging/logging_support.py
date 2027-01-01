@@ -1,4 +1,4 @@
-"""``_unstable.logging`` 测试的公共助手。
+"""``flowing.plugins.logging`` 测试的公共助手。
 
 提供：``harness`` 助手转发（make_runtime / HarnessRuntime / FakeProvider
 脚本回放）、``LogAgent``（setup 中 ``use_logging`` 的测试 Agent）、
@@ -27,7 +27,7 @@ from harness import (
     tool_call_response,
 )
 
-from flowing._unstable.logging import (
+from flowing.plugins.logging import (
     LoggingPlugin,
     logging_plugin_key,
     use_logging,

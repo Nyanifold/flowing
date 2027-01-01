@@ -327,7 +327,7 @@ async def test_t54_stream_abort_partial_kept(agent, provider):
     assert msg.kind is MessageKind.PROVIDER and msg.partial is True
     assert "".join(b.text for b in msg.content) == "已累积"   # 已累积内容定型保留
     assert msg.turn_end is True   # 取消关闭（S-14）
-    await agent._tree_store.drain()
+    await agent._tree_store.flush()
     assert '"partial": true' in (agent._session_dir / "tree.jsonl").read_text()   # 落盘保留
 
 
@@ -414,14 +414,14 @@ async def test_t143_side_query_inflight_cancel(agent, provider):
 async def test_t55_side_query_no_commit(agent, provider):
     script_provider(provider, text_response("历史答复"))
     await agent.query("先有历史")
-    await agent._tree_store.drain()
+    await agent._tree_store.flush()
     before = (set(agent._messages), agent.current_head_id, agent.last_result,
               (agent._session_dir / "tree.jsonl").read_text())
 
     script_provider(provider, text_response("副线答复"))
     text = await agent.side_query("总结以上对话")
     assert text == "副线答复"
-    await agent._tree_store.drain()
+    await agent._tree_store.flush()
     assert set(agent._messages) == before[0]   # 不挂树
     assert agent.current_head_id == before[1]
     assert agent.last_result == before[2]   # 不写 last_result

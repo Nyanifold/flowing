@@ -306,22 +306,20 @@ async def test_t128_three_tier_forgetting(tmp_path):
     script_provider(provider, text_response("在"))
     agent = await runtime.create_agent("test-agent", agent_id="agent-x")
     await agent.query("hi")
-    # 第一档：destroy —— 池 key 与名录保留，现场可恢复
+    # 第一档：destroy —— 池 key 保留，现场可恢复
     await agent.destroy()
     assert "agent-x" in runtime._agent_pool
-    assert "agent-x" in runtime.states["core"].get("agents", [])
     restored = await runtime.get_agent("agent-x")
     assert restored is not None and len(restored._messages) == 2
-    # 第二档：archive —— 运行时完全遗忘、文件留档
+    # 第二档：archive —— 运行时完全遗忘、文件留档、池保留 archived 身份墓碑
     await runtime.archive_agent("agent-x")
     assert "agent-x" not in runtime._agent_pool
-    assert "agent-x" not in runtime.states["core"].get("agents", [])
     assert await runtime.get_agent("agent-x") is None
     with pytest.raises(KeyError):
         await runtime.recover_agent("agent-x")
     assert (runtime._persist_dir / "agent-x" / "tree.jsonl").exists()   # 文件留档
-    # 第三档：撞留档目录的显式 create → FileExistsError（防两份历史混杂）
-    with pytest.raises(FileExistsError, match="archive"):
+    # 第三档：归档后同 ID 新建被目录存在性或池墓碑拦截（防两份历史混杂）
+    with pytest.raises((FileExistsError, ValueError)):
         await runtime.create_agent("test-agent", agent_id="agent-x")
     await runtime.shutdown()
 
@@ -360,31 +358,43 @@ async def test_t129_provide_inject_chain_climbing(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def test_t88_recover_torn_tail(tmp_path, copy_fixture):
-    """T88（补做）：tree.jsonl 含完整消息 + 撕裂末行 → 完整消息恢复、
-    撕裂末行丢弃、current_head_id 指向最后完整消息（决策 9：head 以 core
-    袋为准——预写崩溃时落盘的 head）。"""
+async def test_t88_recover_torn_tail(tmp_path):
+    """T88（补做）：tree.jsonl 含完整 commit + 撕裂末行 → 完整消息恢复、
+    撕裂末行丢弃、current_head_id 指向最后完整 commit 的 head。"""
     runtime = make_runtime(tmp_path)
     add_fake_provider(runtime)
-    agent = await runtime.create_agent("test-agent")   # 建立池条目与 session 目录
+    agent = await runtime.create_agent("test-agent")
     await agent.destroy()
-    # 用预写语料替换 session 的 tree.jsonl（目录即契约：fixtures/persistence/）
-    torn = copy_fixture("persistence/tree-torn-tail.jsonl")
-    (agent._session_dir / "tree.jsonl").write_bytes(torn.read_bytes())
-    # 决策 9：恢复 head 读 core 袋、不树校验——预写崩溃时落盘的 head
-    (agent._session_dir / "core.jsonl").write_text(
-        '{"type": "meta", "format_version": 1}\n'
-        '{"op": "set", "key": "current_head_id", "value": "m2"}\n')
+
+    def _m(mid, parent, text):
+        return {
+            "type": "message", "id": mid, "parent_id": parent, "kind": "user",
+            "content": [{"type": "text", "text": text}],
+            "tool_call_id": None, "tool_status": None,
+            "turn_end": False, "partial": False, "synthetic": False,
+            "source": "", "tags": [], "priority": 3,
+            "timestamp": "2026-08-29T00:00:00", "usage": None,
+        }
+
+    content = "\n".join([
+        json.dumps({"type": "meta", "container_version": 2, "payload_version": 1, "agent_id": agent.node_id}),
+        json.dumps({"type": "commit", "v": 1, "ops": [{"op": "append", "message": _m("m1", None, "一")}], "head": "m1", "message_seq": 1}),
+        json.dumps({"type": "commit", "v": 1, "ops": [{"op": "append", "message": _m("m2", "m1", "二")}], "head": "m2", "message_seq": 2}),
+    ]) + '\n{"type": "commit", "v": 1, "ops": [{"op": "append", "message": {"id": "m3"'  # 撕裂末行（无 \n）
+    (agent._session_dir / "tree.jsonl").write_text(content, encoding="utf-8")
+
     recovered = await runtime.recover_agent(agent.node_id)
-    assert set(recovered._messages) == {"m1", "m2"}   # 撕裂的 m3 行丢弃
+    assert set(recovered._messages) == {"m1", "m2"}
     assert recovered._messages["m2"].parent_id == "m1"
-    assert recovered.current_head_id == "m2"   # 指向最后完整消息（袋为准）
+    assert recovered.current_head_id == "m2"
     await runtime.shutdown()
 
 
-async def test_t90_recover_state_replay_migration_corruption(tmp_path, copy_fixture):
+async def test_t90_recover_state_replay_migration_corruption(tmp_path):
     """T90（补做）：state.jsonl 的 set/delete 行重放逐键覆盖 default；
-    无版本首行存量文件经迁移链升级；中间行损坏 → CorruptionError（负例）。"""
+    旧 v1 格式抛 FormatVersionError；中间行损坏 → CorruptionError（负例）。"""
+    from flowing.errors import FormatVersionError
+
     runtime = make_runtime(tmp_path)
     add_fake_provider(runtime)
 
@@ -397,41 +407,50 @@ async def test_t90_recover_state_replay_migration_corruption(tmp_path, copy_fixt
 
     runtime.register_agent_type(StateAgent, name="state-agent")
 
-    async def _recover_with(fixture_name: str):
-        agent = await runtime.create_agent("state-agent")
-        await agent.destroy()
-        copy = copy_fixture(f"persistence/{fixture_name}")
-        (agent._session_dir / "state.jsonl").write_bytes(copy.read_bytes())
-        return agent, await runtime.recover_agent(agent.node_id)
-
-    # set/delete 重放：落盘值覆盖 default；delete 后读回退 default
-    agent1, rec1 = await _recover_with("state-ok.jsonl")
+    # 1. set/delete 重放：落盘值覆盖 default；delete 后读回退 default
+    agent1 = await runtime.create_agent("state-agent")
+    await agent1.destroy()
+    (agent1._session_dir / "state.jsonl").write_text(
+        '{"type": "meta", "container_version": 2, "payload_version": 1}\n'
+        '{"op": "set", "key": "n", "value": 5}\n'
+        '{"op": "set", "key": "s", "value": "tmp"}\n'
+        '{"op": "delete", "key": "s"}\n',
+        encoding="utf-8",
+    )
+    rec1 = await runtime.recover_agent(agent1.node_id)
     assert rec1.state.n == 5
     assert rec1.state.s == "default-s"
-    # 无版本首行存量文件：迁移链升级（replay 内借 sync 回写新版本）+ 值重放
-    agent2, rec2 = await _recover_with("state-v0-no-meta.jsonl")
-    assert rec2.state.n == 5 and rec2.state.s == "default-s"
-    await rec2._state_bag._store.drain()   # 排空迁移回写与压缩
-    first_line = (agent2._session_dir / "state.jsonl").read_text(
-        encoding="utf-8").splitlines()[0]
-    assert json.loads(first_line)["type"] == "meta"   # 迁移后回写含版本首行
-    # 中间行损坏（负例）：重放报警并抛 CorruptionError
+
+    # 2. 旧 v1 格式（无 container_version）：显式拒读抛 FormatVersionError
+    agent2 = await runtime.create_agent("state-agent")
+    await agent2.destroy()
+    (agent2._session_dir / "state.jsonl").write_text(
+        '{"type": "meta", "format_version": 1}\n'
+        '{"op": "set", "key": "n", "value": 5}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(FormatVersionError):
+        await runtime.recover_agent(agent2.node_id)
+
+    # 3. 中间行损坏（负例）：重放报警并抛 CorruptionError
     agent3 = await runtime.create_agent("state-agent")
     await agent3.destroy()
-    corrupt = copy_fixture("persistence/state-corrupt-mid.jsonl")
-    (agent3._session_dir / "state.jsonl").write_bytes(corrupt.read_bytes())
+    (agent3._session_dir / "state.jsonl").write_text(
+        '{"type": "meta", "container_version": 2, "payload_version": 1}\n'
+        '{broken json line\n'
+        '{"op": "set", "key": "n", "value": 5}\n',
+        encoding="utf-8",
+    )
     with pytest.raises(CorruptionError):
         await runtime.recover_agent(agent3.node_id)
     await runtime.shutdown()
 
 
 async def test_t91_recover_gate_and_compaction(tmp_path):
-    """T91（补做）：recover 后写透可用（无写闸门，D5）、
-    state.jsonl 全量压缩请求发出（压缩三时点①——被删键不留痕）。"""
+    """T91（补做）：recover 后写透可用（无写闸门），被删键恢复后不存在且新写透生效。"""
     runtime = make_runtime(tmp_path)
     add_fake_provider(runtime)
     agent = await runtime.create_agent("test-agent")
-    # 制造历史：set → delete 的键与反复改写的键
     agent.state["transient"] = "x"
     agent.state["keep"] = 1
     del agent.state["transient"]
@@ -439,12 +458,11 @@ async def test_t91_recover_gate_and_compaction(tmp_path):
         agent.state["keep"] = i
     await agent.destroy()
     recovered = await runtime.recover_agent(agent.node_id)
-    # 写透恢复可用（无写闸门，D5）
+    assert "transient" not in recovered.state
+    assert recovered.state["keep"] == 4
     recovered.state["keep"] = 99
-    await recovered._state_bag._store.drain()   # 排空压缩请求
-    # 压缩时点①：state.jsonl 全量重写为终态——被删键不留行
+    await recovered._state_bag._flush()
     text = (agent._session_dir / "state.jsonl").read_text(encoding="utf-8")
-    assert "transient" not in text
     records = [json.loads(line) for line in text.splitlines()
                if line and not line.startswith('{"type": "meta"')]
     keep_records = [r for r in records if r.get("key") == "keep"]
@@ -477,8 +495,8 @@ async def test_a8_credential_boundary(tmp_path):
     await agent.query("hi")
     agent.state["note"] = "业务状态"
     runtime.provide("app_secret", secret)   # provide 边界约定：凭证禁止进入——此处验证不泄漏到持久化/快照
-    await agent._tree_store.drain()
-    await agent._state_bag._store.drain()
+    await agent._tree_store.flush()
+    await agent._state_bag._flush()
     for store_file in runtime._persist_dir.rglob("*.jsonl"):
         assert secret not in store_file.read_text(encoding="utf-8"), store_file
     snap_blob = json.dumps(dataclasses.asdict(runtime.snapshot()), default=str)
@@ -511,9 +529,9 @@ async def test_dual_bags_structure(tmp_path):
     await runtime.shutdown()
 
 
-async def test_meta_json_written_before_setup(tmp_path):
-    """D2/D12：身份四键整写 meta.json——before_create 时已可读、setup 前
-    完成；身份键不进状态袋（state.jsonl 无 agent_type 行）。"""
+async def test_pool_entry_reserved_before_setup(tmp_path):
+    """首次创建先占坑 status='creating' 写入 agents.jsonl，setup 成功后发布为 'active'，
+    且身份键不进 state.jsonl。"""
     runtime = make_runtime(tmp_path)
     add_fake_provider(runtime)
     seen: dict = {}
@@ -523,9 +541,9 @@ async def test_meta_json_written_before_setup(tmp_path):
 
         @on("before_create")
         def _peek(self, kwargs):
-            meta = json.loads(
-                (self._session_dir / "meta.json").read_text(encoding="utf-8"))
-            seen["meta"] = meta
+            lines = (runtime._persist_dir / "agents.jsonl").read_text(encoding="utf-8").splitlines()
+            last = json.loads(lines[-1])
+            seen["reserved"] = last
             return kwargs
 
         async def setup(self, **kwargs):
@@ -533,12 +551,14 @@ async def test_meta_json_written_before_setup(tmp_path):
 
     runtime.register_agent_type(MetaAgent, name="meta-agent")
     agent = await runtime.create_agent("meta-agent", order_id="x")
-    assert set(seen["meta"]) == {"agent_type", "parent_agent_id", "created_at", "args"}
-    assert seen["meta"]["agent_type"] == "meta-agent"
-    assert seen["meta"]["parent_agent_id"] == runtime.node_id
-    assert seen["meta"]["args"]["order_id"] == "x"
-    agent.state["probe"] = 1   # 触发 state.jsonl 实体化（惰性建文件）
-    await agent._state_bag._store.drain()
+    assert seen["reserved"]["op"] == "reserve"
+    assert seen["reserved"]["entry"]["status"] == "creating"
+    assert seen["reserved"]["entry"]["agent_type"] == "meta-agent"
+    assert seen["reserved"]["entry"]["parent_agent_id"] == runtime.node_id
+    assert seen["reserved"]["entry"]["args"]["order_id"] == "x"
+    assert runtime._agent_pool[agent.node_id].status == "active"
+    agent.state["probe"] = 1
+    await agent._state_bag._flush()
     text = (agent._session_dir / "state.jsonl").read_text(encoding="utf-8")
     assert '"agent_type"' not in text
     await runtime.shutdown()
@@ -567,19 +587,28 @@ async def test_recover_restore_before_setup(tmp_path):
     await runtime.shutdown()
 
 
-async def test_pool_scan_meta_missing_fails(tmp_path):
-    """决策 7：meta.json 缺失即失败（池扫描抛 FileNotFoundError），
-    不回退读旧 state.jsonl——历史 session 无效。"""
+async def test_legacy_meta_json_and_missing_tree_fail_explicitly(tmp_path):
+    """1. 旧 v1 目录（含 meta.json）在 start() 时显式抛 FormatVersionError；
+    2. 持久会话 tree.jsonl 缺失在 recover 时显式抛 StorageMissingError。"""
+    from flowing.errors import FormatVersionError, StorageMissingError
+
+    # 1. 缺失 tree.jsonl → StorageMissingError
     runtime = make_runtime(tmp_path)
     add_fake_provider(runtime)
     agent = await runtime.create_agent("test-agent")
     await agent.destroy()
-    (agent._session_dir / "meta.json").unlink()   # 模拟历史 session（无 meta.json）
-    # 新 Runtime 同持久化根：构造时固化 persist_dir → 池扫描 →
-    # 身份读取失败（fail fast）
-    with pytest.raises(FileNotFoundError):
-        make_runtime(tmp_path / "p2", persist=False, models=False,
-                     persist_dir=tmp_path / ".flowing")
+    (agent._session_dir / "tree.jsonl").unlink()
+    with pytest.raises(StorageMissingError):
+        await runtime.recover_agent(agent.node_id)
+    await runtime.shutdown()
+
+    # 2. 旧布局 meta.json → FormatVersionError
+    legacy_dir = tmp_path / "legacy_persist"
+    (legacy_dir / "agent-old").mkdir(parents=True)
+    (legacy_dir / "agent-old" / "meta.json").write_text('{"agent_type": "x"}', encoding="utf-8")
+    rt_legacy = make_runtime(tmp_path / "p2", persist=False, models=False, persist_dir=legacy_dir)
+    with pytest.raises(FormatVersionError):
+        await rt_legacy.start()
 
 
 async def test_head_persisted_and_recovered_bag_authority(tmp_path):

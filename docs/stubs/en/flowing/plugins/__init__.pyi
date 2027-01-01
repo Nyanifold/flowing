@@ -1,7 +1,8 @@
 """Built-in extension packages and the common plugin interface.
 
 This package contains the common :class:`Plugin` base class and the built-in
-``skills``, ``comm``, ``peers``, ``cron``, ``workflow``, and ``clipboard`` extensions.
+``skills``, ``comm``, ``peers``, ``cron``, ``workflow``, ``clipboard``, and
+``logging`` extensions.
 Built-in extensions ship with Flowing but are not installed automatically.
 The core consumes the plugin interface through
 ``flowing.runtime.Runtime.install()`` and does not depend on any particular
@@ -15,7 +16,8 @@ with a ``use_xxx(self)`` function). A capability from an extension that was
 not enabled is absent; the framework does not install it and then skip it at
 runtime.
 
-Flowing calls only ``install()`` and ``shutdown()`` on a plugin instance.
+Flowing calls ``install()``, ``start()``, and ``shutdown()`` on a plugin
+instance.
 Runtime collaboration after installation uses the plugin's own interfaces,
 ``provide``/``inject``, or the message queue; the framework does not call
 arbitrary plugin methods during normal operation.

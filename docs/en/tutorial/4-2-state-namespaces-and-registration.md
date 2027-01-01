@@ -52,8 +52,8 @@ caller.state["user_prefs"] = preferences
 ### `register_state`: named bags
 
 ```python
-agent.register_state("audit")
-runtime.register_state("app")
+await agent.register_state("audit")
+await runtime.register_state("app")
 ```
 
 Named bags follow the same state-view contract as the default bag; they split
@@ -105,7 +105,7 @@ async def main() -> Runtime:
     # runtime.set_models("@/models.yaml")
     runtime.set_model_tags("@/model-tags.yaml")
 
-    app_state = runtime.register_state("app")
+    app_state = await runtime.register_state("app")
     app_state["boots"] = app_state.get("boots", 0) + 1
 
     await runtime.mount("@/root.fya", agent_id="agent-main")

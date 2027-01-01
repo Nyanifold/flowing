@@ -103,3 +103,13 @@ async def test_t04_provide_in_install_visible_to_agents(tmp_path):
     runtime.install(_ProvidePlugin())
     agent = await runtime.create_agent("test-agent")
     assert agent.inject("k") == "v"
+
+
+async def test_t05_install_after_start_raises(tmp_path):
+    runtime = make_runtime(tmp_path)
+    await runtime.start()
+    try:
+        with pytest.raises(RuntimeError, match="install"):
+            runtime.install(_RecorderPlugin())
+    finally:
+        await runtime.shutdown()

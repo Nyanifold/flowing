@@ -152,6 +152,7 @@ from flowing.errors import (
     FlowingError,
     FormatError,
     Intercepted,
+    PersistencePolicyError,
     ToolNotFoundError,
     UnknownToolError,
     UnpairedToolCallError,
@@ -182,7 +183,18 @@ from flowing.params import (
 from flowing.parsable import _UNSET, PENDING, Parsable
 from flowing.parser import EntryRef, normalize_entries, split_as
 from flowing.paths import GLOB_META
-from flowing.persistence import FileRecordStore, RecordStore, StateView
+from flowing.persistence import (
+    UNSET,
+    AgentConfig,
+    AppendMessageOp,
+    FlushMode,
+    MessageStore,
+    MessageTreeCommit,
+    PersistencePolicy,
+    StateView,
+)
+from flowing.persistence.file import FilePersistenceBackend
+from flowing.persistence.validation import validate_state_name
 from flowing.provide import inject_from
 from flowing.providers import Provider, ProviderDelta, ProviderResponse, Usage
 from flowing.snapshot import (
@@ -1336,94 +1348,70 @@ class Agent:
 
     # ─────────────────── 实例属性：持久化（内部） ────────────────────────
 
-    _session_dir: Path
-    """本 Agent 的 session 持久化目录（``tree.jsonl`` / ``core.jsonl`` /
-    ``state.jsonl`` / ``meta.json`` 所在目录）。
+    default_agent_config: ClassVar[AgentConfig | None] = None
+    """类级默认框架配置（4 级配置继承的第 3 级：Runtime 默认 < agent_routes < 本属性 < 调用点 agent_config）。"""
 
-    创建管线预绑：``Runtime.create_agent(session_dir=...)`` 指定（绝对
-    路径原样 / 相对 ``runtime._persist_dir``），缺省
-    ``persist_dir / node_id``；恢复路径从池元数据回绑。子类可在
-    ``super().__init__()``
-    之前覆写本字段实现“初始化时指定”。内部 API，不属稳定契约。
-    """
-    _tree_store: RecordStore
-    """``tree.jsonl`` 的落盘后端（write-behind：提交同步排队、drain
-    任务串行落盘；墓碑压缩在 store 内部自主触发）。构造在
-    ``__init__`` （经 :meth:`_open_stores`）。内部 API，不属稳定契约。
-    """
+    _session_dir: Path | None
+    """本 Agent 的文件后端 session 目录（仅绑定 ``FilePersistenceBackend`` 时非 ``None``）。内部 API。"""
+    _agent_type: str
+    """创建或恢复时绑定的类型名字符串（含 ``ephemeral`` 实例，不依赖查询 ``_agent_pool``）。内部 API。"""
+    _persistence_policy: PersistencePolicy
+    """本 Agent 生效的持久化路由策略。内部 API。"""
+    _flush_mode: FlushMode
+    """本 Agent 生效的刷盘屏障策略（``write_behind`` / ``per_turn`` / ``per_record``）。内部 API。"""
+    _storage_location: dict[str, Any]
+    """本 Agent 的后端定位字典（如 file 后端的 ``{"session_dir": ...}``；DB/Memory/Noop 为 ``{}``）。内部 API。"""
+    _tree_store: MessageStore
+    """消息树持久化后端（同域管理消息拓扑、``current_head_id`` 与 ``message_seq``）。内部 API。"""
     _core_state: StateView
-    """核心状态袋（``core.jsonl`` 后端内嵌，``merge_last_line=True``）；
-    框架私有——真状态 2 键（child_ids + current_head_id，property
-    透传）。不对外暴露（用户经 :attr:`state` 或 :meth:`register_state`
-    开新袋，不碰 core）。构造点同为 ``__init__`` （经
-    :meth:`_open_stores`）。内部 API。
-    """
+    """框架私有核心状态袋（承载 ``child_ids`` 及未来非消息树框架元数据）。内部 API。"""
     _state_bag: StateView
-    """默认状态袋（``state.jsonl`` 后端内嵌，``merge_last_line=True``）；
-    :attr:`state` property 的落点；业务 / 插件状态键（``state.register``
-    缺省落点）。构造点同为 ``__init__`` （经 :meth:`_open_stores`）。
-    内部 API。
-    """
+    """默认业务状态袋（:attr:`state` property 落点）。内部 API。"""
+    _current_head_id: str | None
+    """消息级树当前活动头游标（权威由 ``_tree_store`` 同域原子持久化）。内部 API。"""
+    _message_seq: int
+    """单调不回退的消息序号高水位（权威由 ``_tree_store`` 同域原子持久化）。内部 API。"""
+    _persistence_fault: BaseException | None
+    """持久化致命故障标记（置位后 ``_work_loop`` 停止消费新回合）。内部 API。"""
+    _artifact_dir: Path | None
+    """惰性按需创建的私有临时/产物目录。内部 API。"""
 
     # ────────────────────────── 构造与内部初始化 ──────────────────────────
 
     def __init__(self) -> None:
-        """同步骨架——只做赋值，不做任何 I/O（内部 API，不属稳定契约）。
-
-        实例化不由用户直接调用：创建走 ``Runtime.create_agent`` 管线
-        （前处理已分配 ``node_id`` / ``runtime`` / ``_parent_id`` /
-        ``_session_dir``），恢复走 ``Runtime.recover_agent``。
-
-        职责（顺序不敏感，全部同步）：
-
-        - 建立全部空结构：``_children`` / ``_provided`` / ``hooks`` /
-          ``prompt_blocks`` / ``_message_queue`` / ``_messages`` / ``chain`` /
-          ``_executions`` / ``_pending_turns`` / ``_tool_entries`` /
-          ``_subagent_entries`` 等；``current_turn = None``、``_pause_gate``
-          初始放行。
-        - 建立 ``_extra`` （实例级静默仓库）与持久化后端——经
-          :meth:`_open_stores` （session 目录由管线预绑，骨架期即可知）。
-        - 注入 ``system_prompt`` 惰性引用块（``prompt_blocks[0]``，
-          ``by="core"``）。
-        - 调 :meth:`_init_hooks` 同步注册 ``@on()`` 声明的钩子。
-
-        开发者自己引入的装配逻辑（依赖 args / inject 的赋值、业务钩子
-        注册、Composable 启用）放 :meth:`setup`。
-        """
-        # _extra 与状态袋在 __init__ 建立——管线第 2 步
-        # （__new__ 绑 node_id / runtime / _parent_id）先于 __init__，
-        # session 目录骨架期即可知，“尚不可知”的旧表述作废
-        self._extra = {}   # 实例级静默仓库；fya 装配层在生成 setup() 前置段合入未知字段
-        self._open_stores(self._session_dir)   # 持久化后端（换装点，见 _open_stores；session 目录由管线预绑——create_agent(session_dir=...) 或默认 persist_dir/node_id，子类可于 super().__init__() 前覆写 self._session_dir）
+        """同步骨架——只做赋值与轻量句柄打开，不做任何阻塞 I/O（内部 API）。"""
+        self._extra = {}
+        self._current_head_id = None
+        self._message_seq = 0
+        self._persistence_fault = None
+        self._artifact_dir = None
+        self._state_bags: dict[str, StateView] = {}
+        self._state_bag_backends: dict[str, str] = {}
+        self._state_reg_lock = asyncio.Lock()
+        self._ephemeral_child_ids: dict[str, str] = {}
+        self._open_stores()
         self._children = {}
-        self._state_bags: dict[str, StateView] = {}   # 命名状态空间注册表（D3：name → 视图；destroy 全关 + 幂等）
         self._provided = {}
         self.hooks = HookRegistry()
         self.prompt_blocks = PromptBlockList()
-        self._message_queue = MessageQueue()   # 无参：纯内存优先级队列
+        self._message_queue = MessageQueue()
         self._messages = {}
-        self.chain = MessageChain(self)   # 构造收属主 Agent——五 op
-        # 直接操作 Agent._messages 并经 Agent._persist_message 落盘
+        self.chain = MessageChain(self)
         self._executions = {}
-        self._background_tasks: dict[str, asyncio.Task] = {}   # 后台任务注册表（B9：按 id 取消/查询 + 强引用防 GC + destroy 统一覆盖；cancel_by_tag 不涉及）
-        self._task_seq = 0   # 后台任务 id 自增计数器（纯内存：注册表不落盘，恢复后为空，计数随之归零）
-        self._execution_seq = 0   # Execution id 自增计数器（同上，纯内存）
+        self._background_tasks: dict[str, asyncio.Task] = {}
+        self._task_seq = 0
+        self._execution_seq = 0
         self._pending_turns = {}
         self._tool_entries = {}
         self._subagent_entries = {}
         self.current_turn = None
-        self.last_result = None   # 未产生过结果为 None（_run_turn 统一收尾段覆写）
-        self._measured_tool_names = set()   # 估算锚点记账（provider_gen 并入；纯内存不持久化）
+        self.last_result = None
+        self._measured_tool_names = set()
         self._pause_gate = asyncio.Event()
-        self._pause_gate.set()   # 初始放行
+        self._pause_gate.set()
         self._turn_abort = asyncio.Event()
-        # 注入 system_prompt 惰性引用块（prompt_blocks[0]，by="core"；
-        # cache 取 append 默认值 "dynamic"——该标记暂无消费方（内置
-        # adapter 不消费；每次 provider_gen 都现场重新解析，与取值无关），
-        # 且不推荐 prompt 块放真正频繁变动的内容（未来 adapter 消费
-        # 该标记时会破坏 provider 侧前缀缓存），故无需显式标 static）
-        self.prompt_blocks.append("system_prompt", Parsable("{{ self.system_prompt }}"), by="core")   # 类属性经渲染上下文 self 入口访问（不在 __dict__ 摊平里）
-        self._init_hooks()   # 同步注册 @on() 声明的钩子
+        self.prompt_blocks.append("system_prompt", Parsable("{{ self.system_prompt }}"), by="core")
+        self._init_hooks()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """``source_file`` 自动推算（内部 API，不属稳定契约）。
@@ -1522,120 +1510,228 @@ class Agent:
 
     @property
     def child_ids(self) -> dict[str, str]:
-        """语义名 → agent_id 翻译表——core 袋唯一真值（内部 API）。
-
-        只读（用户写 → ``AttributeError``）；框架内部写经
-        ``_core_state["child_ids"]`` 整表写透落盘。骨架期（袋未建立）返回
-        空表。
-        """
+        """语义名 → agent_id 翻译表（合并持久 ``_core_state['child_ids']`` 与进程内临时子 Agent）。"""
         bag = self.__dict__.get("_core_state")
-        if bag is None:
-            return {}
-        try:
-            return bag["child_ids"]
-        except KeyError:
-            return {}
+        persisted_ids: dict[str, str] = {}
+        if bag is not None:
+            try:
+                persisted_ids = dict(bag["child_ids"])
+            except KeyError:
+                persisted_ids = {}
+        ephemeral_ids = self.__dict__.get("_ephemeral_child_ids")
+        if ephemeral_ids:
+            persisted_ids.update(ephemeral_ids)
+        return persisted_ids
 
     @property
     def current_head_id(self) -> str | None:
-        """消息级树游标——core 袋真值（内部 API）。
+        """消息级树当前活动头游标（权威由 ``_tree_store`` 同域托管）。"""
+        return self.__dict__.get("_current_head_id")
 
-        只读（用户写 → ``AttributeError``）；框架内部写经
-        ``_core_state["current_head_id"]`` 写透落盘，恢复以袋值为准、不
-        校验树。骨架期（袋未建立）返回 ``None``。
-        """
-        bag = self.__dict__.get("_core_state")
-        if bag is None:
-            return None
-        try:
-            return bag["current_head_id"]
-        except KeyError:
-            return None
+    def ensure_artifact_dir(self) -> Path:
+        """惰性创建并返回本 Agent 专属的临时/产物目录（与持久化后端正交）。"""
+        if self._artifact_dir is None:
+            self._artifact_dir = self.runtime.persist_dir / "artifacts" / self.node_id
+        self._artifact_dir.mkdir(parents=True, exist_ok=True)
+        return self._artifact_dir
 
-    def _open_stores(self, session_dir: Path) -> None:
-        """建立本 Agent 的持久化后端（内部 API，不属稳定契约）。
+    def _on_store_poison(self, exc: BaseException) -> None:
+        """任一底层 MessageStore / KvStore 后台毒化时的统一故障上报入口。"""
+        if self._persistence_fault is None:
+            self._persistence_fault = exc
 
-        构造点为 ``__init__``：session 目录由管线预绑
-        （``create_agent(session_dir=...)`` 或默认 ``persist_dir / node_id``），
-        骨架期即可知。建立三个后端：
+    def _wire_store_poison(self, store: Any) -> None:
+        setter = getattr(store, "set_poison_callback", None)
+        if callable(setter):
+            setter(self._on_store_poison)
 
-        - ``_tree_store`` —— ``tree.jsonl`` 的
-          :class:`~flowing.persistence.FileRecordStore`；
-        - ``_core_state`` —— 核心状态袋（``core.jsonl`` 内嵌，
-          ``merge_last_line=True``；框架私有：child_ids / current_head_id）；
-        - ``_state_bag`` —— 默认状态袋（``state.jsonl`` 内嵌，
-          ``merge_last_line=True``；:attr:`state` property 返回）。
+    def _open_stores(self) -> None:
+        """按生效的 ``PersistencePolicy`` 同步打开轻量 Store 句柄（零阻塞 IO）。"""
+        policy: PersistencePolicy = self.__dict__.get("_persistence_policy") or PersistencePolicy()
+        location: dict[str, Any] = dict(self.__dict__.get("_storage_location") or {})
+        flush_mode: FlushMode = self.__dict__.get("_flush_mode") or "write_behind"
+        registry = self.runtime._backend_registry
 
-        身份四键（agent_type / parent_agent_id / created_at / args）不在
-        本方法——独立 ``meta.json`` 由 Runtime 管线整写。命名状态空间
-        （:meth:`register_state`）也不在此（独立文件、即时重放）。本方法
-        是后端换装点：未来非文件后端在此替换 ``FileRecordStore`` 构造。
-        """
-        self._tree_store = FileRecordStore(session_dir / "tree.jsonl")
-        self._core_state = StateView(
-            FileRecordStore(session_dir / "core.jsonl", merge_last_line=True))
-        self._state_bag = StateView(
-            FileRecordStore(session_dir / "state.jsonl", merge_last_line=True))
-        # 核心键初始槽（直写 _persisted 不落盘——create 首次写透才产生行；
-        # recover 由 _restore 重放覆盖；D4 后 register 缺省即写会落盘，
-        # 初始化语义不走 register 以避免恢复期产生脏行）
+        msg_backend = registry.get(policy.messages)
+        core_backend = registry.get(policy.resolved_core())
+        state_backend = registry.get(policy.state)
+
+        self._tree_store = msg_backend.open_message_store(
+            self.node_id,
+            location=location,
+            flush_mode=flush_mode,
+        )
+        self._wire_store_poison(self._tree_store)
+        core_kv = core_backend.open_kv_store("agent", self.node_id, "core", location=location)
+        self._wire_store_poison(core_kv)
+        self._core_state = StateView(core_kv)
+        state_kv = state_backend.open_kv_store("agent", self.node_id, "state", location=location)
+        self._wire_store_poison(state_kv)
+        self._state_bag = StateView(state_kv)
         self._core_state._persisted.setdefault("child_ids", {})
-        self._core_state._persisted.setdefault("current_head_id", None)
-        self._core_state._persisted.setdefault("message_seq", 0)   # 消息 id 自增计数器（持久化：恢复续接，tombstone/压缩不影响）
 
-    def register_state(self, name: str, backend: str = "file") -> StateView:
-        """开启一个命名状态空间，返回其 :class:`StateView` （公共 API）。
+    async def _flush_all_stores(self) -> None:
+        """排空本 Agent 全部受承诺持久化句柄（含 ``_tree_store``、``_core_state``、``_state_bag`` 与持久命名袋）。"""
+        try:
+            await self._tree_store.flush()
+            await self._core_state._flush()
+            await self._state_bag._flush()
+            for view in self._state_bags.values():
+                await view._flush()
+        except BaseException as exc:
+            self._persistence_fault = exc
+            raise
 
-        .. rubric:: 功能介绍
+    async def _close_all_stores_best_effort(self) -> list[BaseException]:
+        """尽力关闭全部已打开 Store 句柄，单个故障不阻断其余句柄释放。"""
+        errors: list[BaseException] = []
+        closers: list[Any] = []
+        if "_tree_store" in self.__dict__:
+            closers.append(self._tree_store.close)
+        if "_core_state" in self.__dict__:
+            closers.append(self._core_state._close)
+        if "_state_bag" in self.__dict__:
+            closers.append(self._state_bag._close)
+        for view in self.__dict__.get("_state_bags", {}).values():
+            closers.append(view._close)
+        for close_fn in closers:
+            try:
+                await close_fn()
+            except Exception as exc:
+                _logger.exception("agent %s: store close failed; continuing cleanup", self.node_id)
+                errors.append(exc)
+        return errors
 
-        打开本 Agent 的一个命名状态袋：``<session_dir>/<name>.jsonl``。
-        与 :attr:`state` （默认袋）对称的扩展通道：命名袋是插件 / 领域的
-        独立状态空间（独立文件、独立压缩 / 崩溃边界），不挂载任何 agent
-        属性——调用方自行持有返回的袋对象。
+    async def _purge_all_stores_best_effort(
+        self,
+        *,
+        tree_initialized: bool = True,
+        kv_created: bool = True,
+    ) -> None:
+        """创建失败回滚时仅清理已证明归属本次创建的未发布残留存储。"""
+        stores: list[Any] = []
+        if tree_initialized and "_tree_store" in self.__dict__:
+            if getattr(self._tree_store, "_owned_initialized", True):
+                stores.append(self._tree_store)
+        if kv_created:
+            if "_core_state" in self.__dict__:
+                stores.append(self._core_state._store)
+            if "_state_bag" in self.__dict__:
+                stores.append(self._state_bag._store)
+            for view in self.__dict__.get("_state_bags", {}).values():
+                stores.append(view._store)
+        for store in stores:
+            try:
+                await store.purge()
+            except Exception:
+                _logger.exception("agent %s: store purge failed during rollback", self.node_id)
 
-        .. rubric:: 行为要点
+    async def register_state(
+        self,
+        name: str,
+        *,
+        backend: str | None = None,
+    ) -> StateView:
+        """异步开启一个命名状态空间（单飞防重开、串行更新池路由），返回其 :class:`StateView`。"""
+        validate_state_name(name)
+        async with self._state_reg_lock:
+            existing = self._state_bags.get(name)
+            if existing is not None:
+                bound = self._state_bag_backends.get(name)
+                if backend is not None and bound is not None and backend != bound:
+                    raise PersistencePolicyError(
+                        f"named state {name!r} of agent {self.node_id!r} is already bound to "
+                        f"backend {bound!r}, cannot rebind to {backend!r}"
+                    )
+                return existing
 
-        - 幂等：同 ``name`` 重复调用返回同一视图（同一文件一视图）。
-        - ``backend`` 当前仅 ``"file"``；其它值 → ``ValueError``。
-        - ``name`` 校验：合法文件名（不含路径分隔符 / ``..``）；不与
-          保留文件 ``state`` / ``core`` / ``tree`` / ``meta`` 重名 →
-          否则 ``ValueError``。
-        - 打开即重放：持久值立即装袋（开空间即恢复）。
-        - 键登记走 ``view.register(key, default)``。
+            bound_map: dict[str, str] = self.__dict__.get("_bound_named_states") or {}
+            pool_entry = self.runtime._agent_pool.get(self.node_id)
+            if pool_entry is not None and name in pool_entry.named_states:
+                bound_backend = pool_entry.named_states[name]
+            elif name in bound_map:
+                bound_backend = bound_map[name]
+            else:
+                bound_backend = None
 
-        :param name: 命名状态空间名。
-        :param backend: 后端（当前仅 ``"file"``）。
-        :return: 命名袋的 :class:`StateView`。
+            if bound_backend is not None:
+                if backend is not None and backend != bound_backend:
+                    raise PersistencePolicyError(
+                        f"named state {name!r} of agent {self.node_id!r} is persisted on "
+                        f"backend {bound_backend!r}, cannot reopen on {backend!r}"
+                    )
+                target_backend_name = bound_backend
+            else:
+                target_backend_name = backend if backend is not None else self._persistence_policy.state
 
-        .. seealso:: :attr:`state`、:class:`flowing.persistence.StateView`
-        """
-        if backend != "file":
-            raise ValueError(f"register_state backend only supports 'file': {backend!r}")
-        existing = self._state_bags.get(name)
-        if existing is not None:
-            return existing   # 幂等：同 name → 同视图
-        # name 校验：合法文件名（无路径分隔符 / ..）；不与保留文件重名
-        if not name or name in ("state", "core", "tree", "meta"):
-            raise ValueError(
-                f"state namespace name is unavailable: {name!r} (empty or reserved name state/core/tree/meta)")
-        if "/" in name or "\\" in name or ".." in Path(name).parts:
-            raise ValueError(
-                f"state namespace name must not contain path separators or ..: {name!r}")
-        view = StateView(FileRecordStore(
-            self._session_dir / f"{name}.jsonl", merge_last_line=True))
-        # 即时恢复：重放持久值进 _persisted（开空间即恢复）
-        persisted = view._persisted
-        for record in list(view._store.replay()):   # replay 是惰性生成器——显式消费
-            op = record.get("op")
-            if op == "set":
-                persisted[record["key"]] = record["value"]
-            elif op == "delete":
-                persisted.pop(record["key"], None)
-            # 未知行形态（meta 已被 replay 吸收）静默跳过
-        if persisted:
-            view._maybe_compact(force=True)
-        self._state_bags[name] = view
-        return view
+            backend_obj = self.runtime._backend_registry.get(target_backend_name)
+            if self._persistence_policy.ephemeral and backend_obj.is_persistent:
+                raise PersistencePolicyError(
+                    f"ephemeral agent {self.node_id!r} cannot register named state {name!r} "
+                    f"on persistent backend {target_backend_name!r}"
+                )
+
+            location = dict(self._storage_location)
+            if isinstance(backend_obj, FilePersistenceBackend) and "session_dir" not in location:
+                location = backend_obj.format_location(None, self.node_id)
+
+            kv_store = backend_obj.open_kv_store("agent", self.node_id, name, location=location)
+            self._wire_store_poison(kv_store)
+            view = StateView(kv_store)
+            try:
+                await view._load()
+                # 重新读取最新池条目（含尚未发布的 creating 条目），确保路由落盘后再交付可写视图
+                latest_entry = self.runtime._agent_pool.get(self.node_id)
+                creating_map = getattr(self.runtime, "_creating_pool_entries", None)
+                creating_entry = creating_map.get(self.node_id) if isinstance(creating_map, dict) else None
+                target_entry = latest_entry if latest_entry is not None else creating_entry
+                if (
+                    not self._persistence_policy.ephemeral
+                    and target_entry is not None
+                    and target_entry.named_states.get(name) != target_backend_name
+                ):
+                    new_named = {**target_entry.named_states, name: target_backend_name}
+                    new_identities = {
+                        **target_entry.backend_identities,
+                        target_backend_name: backend_obj.storage_identity(),
+                    }
+                    new_location = dict(target_entry.location)
+                    if "session_dir" in location and "session_dir" not in new_location:
+                        new_location["session_dir"] = location["session_dir"]
+                    updated_entry = type(target_entry)(
+                        agent_id=target_entry.agent_id,
+                        agent_type=target_entry.agent_type,
+                        parent_agent_id=target_entry.parent_agent_id,
+                        created_at=target_entry.created_at,
+                        args=dict(target_entry.args),
+                        persistence=target_entry.persistence,
+                        status=target_entry.status,
+                        named_states=new_named,
+                        backend_identities=new_identities,
+                        location=new_location,
+                    )
+                    pool_backend = self.runtime._get_pool_backend()
+                    if latest_entry is not None:
+                        await pool_backend.update_agent_entry(updated_entry)
+                        self.runtime._agent_pool[self.node_id] = updated_entry
+                    else:
+                        update_creating = getattr(pool_backend, "update_creating_entry", None)
+                        if callable(update_creating):
+                            await update_creating(updated_entry)
+                        if isinstance(creating_map, dict):
+                            creating_map[self.node_id] = updated_entry
+                    if "session_dir" in new_location:
+                        self._storage_location = new_location
+                        if isinstance(backend_obj, FilePersistenceBackend) and self._session_dir is None:
+                            self._session_dir = backend_obj.resolve_session_dir(new_location, self.node_id)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await view._close()
+                raise
+
+            self._state_bags[name] = view
+            self._state_bag_backends[name] = target_backend_name
+            return view
 
     @property
     def state(self) -> StateView:
@@ -1806,175 +1902,87 @@ class Agent:
             - :meth:`flowing.runtime.Runtime.get_agent` —— 现场恢复入口。
             - :meth:`flowing.runtime.Runtime.shutdown` —— 进程级收尾。
         """
-        # 幂等守卫（docstring 行为要点：重复调用安全，二次调用“直接返回”）：
-        # **本实例**已摘除即二次调用，直接返回——按身份比较而非 id：本 id
-        # 可能已被“有 key 无 value → 现场恢复”重建为新实例重新注册，
-        # 旧实例（如亲节点 _children 里的过期引用）不得再操作已关闭的后端
-        if self.runtime._nodes.get(self.node_id) is not self:
-            return
-        for fut in list(self._pending_turns.values()):   # 1. resolve 所有 pending
-            if not fut.done():
-                fut.set_result(TurnResult(
-                    turn=TurnContext(started_at=datetime.now(), message_ids=[]),
-                    final_text="", status="cancelled", token_usage=None,
-                    finish_reason="cancelled"))
-        self._pending_turns.clear()
-        # 1.5（B11）：后台任务统一取消 + 显式清空——后台任务不在工作循环栈内，
-        # loop_task.cancel() 覆盖不到，必须显式取消；只 cancel 不 await（执行体
-        # 可忽略取消，await 无界会让 destroy 挂起）；clear() 不依赖 done_callback
-        # 时序（destroy 后注册表立即为空）
-        self.cancel_all_background_tasks()
-        self._background_tasks.clear()
-        # 2. 取消工作循环 Task（具名句柄 _loop_task，由管线第 10 步赋值）；
-        # 幂等与骨架期护栏：loop 未启动（__dict__ 无句柄）时跳过
-        loop_task = self.__dict__.get("_loop_task")
-        if loop_task is not None:
-            loop_task.cancel()   # cancel 注入点 = 工作循环当前悬停的 await
-            with contextlib.suppress(asyncio.CancelledError):
-                await loop_task   # 等循环 finally 落地后再关后端（防关库后提交）
-        await self._tree_store.close()   # 2b. 排空屏障 + 停写任务（契约②钉死点）
-        # 2c. 压缩三时点②：destroy 收尾双袋 + 全部已打开命名袋全量压缩
-        #     （请求随 _close 排空一并执行）
-        self._core_state._maybe_compact(force=True)
-        await self._core_state._close()
-        self._state_bag._maybe_compact(force=True)
-        await self._state_bag._close()
-        for view in self._state_bags.values():   # 命名袋（D3）：枚举全部逐个关闭
-            view._maybe_compact(force=True)
-            await view._close()
-        await self.hooks.before_destroy.dispatch(self)   # 3.
-        # 4. 深度优先递归（双来源收集：_children 生命周期子树 ∪ _nodes 按
-        #    _parent_id 扫描——后者覆盖“destroy 后现场恢复”重新注册的同 id
-        #    新实例（旧引用已随本例的幂等守卫失效）；重复/过期引用由
-        #    child.destroy() 的幂等守卫兜住）
-        seen_children: set[int] = set()
-        for child in [*list(self._children.values()),
-                      *[node for node in self.runtime._nodes.values()
-                        if getattr(node, "_parent_id", None) == self.node_id]]:
-            if id(child) in seen_children:
-                continue
-            seen_children.add(id(child))
-            await child.destroy()
-        self._children.clear()
-        self.runtime._nodes.pop(self.node_id, None)     # 5. 从 _nodes 摘除（池 key 保留）
-        await self.hooks.after_destroy.dispatch(self)    # 6.
+        # 走 per-agent_id 互斥锁（可重入 ContextVar 保护，与 archive_agent/get_agent 串行）
+        async with self.runtime._lock_agent(self.node_id):
+            if self.runtime._nodes.get(self.node_id) is not self:
+                return
+            for fut in list(self._pending_turns.values()):   # 1. resolve 所有 pending
+                if not fut.done():
+                    fut.set_result(TurnResult(
+                        turn=TurnContext(started_at=datetime.now(), message_ids=[]),
+                        final_text="", status="cancelled", token_usage=None,
+                        finish_reason="cancelled"))
+            self._pending_turns.clear()
+            self.cancel_all_background_tasks()
+            self._background_tasks.clear()
+            loop_task = self.__dict__.get("_loop_task")
+            if loop_task is not None:
+                loop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop_task
+            await self._close_all_stores_best_effort()
+            await self.hooks.before_destroy.dispatch(self)   # 3.
+            seen_children: set[int] = set()
+            for child in [*list(self._children.values()),
+                          *[node for node in list(self.runtime._nodes.values())
+                            if getattr(node, "_parent_id", None) == self.node_id]]:
+                if id(child) in seen_children:
+                    continue
+                seen_children.add(id(child))
+                await child.destroy()
+            self._children.clear()
+            self.runtime._nodes.pop(self.node_id, None)     # 5. 从 _nodes 摘除（池 key 保留）
+            await self.hooks.after_destroy.dispatch(self)    # 6.
         # _parent_id 不改写：id 是历史事实，不承担死活语义（见 docstring 时序说明）
 
     async def _restore(self) -> None:
-        """从自己 session 目录重放持久化记录（内部 API，不属稳定契约）。
+        """从持久化后端异步加载消息树、核心状态袋与默认状态袋（内部 API）。"""
+        # ① 异步加载消息树快照（含 current_head_id 与 message_seq；后端自主处理
+        #    空会话 / StorageMissingError / CorruptionError / Noop 丢弃）
+        snapshot = await self._tree_store.load_tree()
+        self._messages = {msg.id: msg for msg in snapshot.messages}
+        self._current_head_id = snapshot.current_head_id
+        self._message_seq = snapshot.message_seq
 
-        只有恢复管线调用，时机固定在 ``__init__`` 之后、``before_recover``
-        之前：读自己目录的 ``tree.jsonl`` 逐行重建消息级树（``Message.id``
-        + ``parent_id`` 链；撕裂末行丢弃；低版本经
-        :data:`flowing.persistence.MIGRATIONS` 迁移链升级并回写）→ 读
-        ``core.jsonl`` 恢复核心袋（child_ids / current_head_id，head 以
-        袋值为准）→ 读 ``state.jsonl`` 将全部持久化行重放进默认袋。恢复
-        边界 = 已持久化消息；进行中的逻辑 Turn 丢弃不续跑。孤立 tool_call
-        （PROVIDER 消息引用、但结果消息缺失）合成 ``synthetic=True``
-        占位 TOOL 消息封闭配对，占位 id 为确定性的 ``synthetic-{call_id}``
-        （同一次调用每次恢复合成同一 id，parent 链自愈）；若 provider
-        消息本是分支尾，head 随占位消息上移。纯数据之外派生的运行时结构
-        （如 cron 定时器）由随后的 ``after_recover`` 钩子重建。session
-        目录不存在时按空 session 处理并报出可诊断错误。
-        """
-        # ① self._tree_store.replay() 逐行重建消息级树（Message.id +
-        #    parent_id 链；消息行建树、tombstone/update/move 变更行按序
-        #    做手术；撕裂末行由 replay 截断丢弃；悬空变更行（墓碑压缩后
-        #    目标可缺失）跳过容忍——不当作 corruption）
-        if not self._session_dir.exists():
-            # 池元数据与目录不一致：按空 session 处理 + 可诊断告警
-            _logger.warning("agent %s: session dir missing; restoring with an empty session: %s",
-                            self.node_id, self._session_dir)
-        order: list[str] = []   # 消息行序（head 推导：最后一条存活的已挂树消息）
-        for record in list(self._tree_store.replay()):   # replay 是惰性生成器——显式消费
-            rtype = record.get("type")
-            if rtype == "message":
-                msg = from_record(record)
-                self._messages[msg.id] = msg
-                order.append(msg.id)
-            elif rtype == "tombstone":
-                rid = record.get("id")
-                self._messages.pop(rid, None)   # 悬空墓碑容忍（目标缺失跳过）
-                if rid in order:
-                    order.remove(rid)
-            elif rtype == "update":
-                target = self._messages.get(record.get("id"))
-                if target is not None:   # 悬空 update 容忍
-                    target.content = [_block_from_record(b)
-                                      for b in record.get("content", [])]
-            elif rtype == "move":
-                target = self._messages.get(record.get("id"))
-                if target is not None:   # 悬空 move 容忍
-                    target.parent_id = record.get("parent_id")
-        # ② 读 core.jsonl（_core_state._store.replay()）逐键重放进核心袋
-        #    （直写 _persisted 绕过写通道；current_head_id 落盘此袋——
-        #    恢复 head 以袋为准、不树校验，决策 9）
-        core_persisted = self._core_state._persisted
-        for record in list(self._core_state._store.replay()):
-            op = record.get("op")
-            if op == "set":
-                core_persisted[record["key"]] = record["value"]
-            elif op == "delete":
-                core_persisted.pop(record["key"], None)
-            # 未知行形态（meta 已被 replay 吸收）静默跳过
-        # ①b 孤立 tool_call 合成占位（配对锚为消息字段）：
-        #    扫描 PROVIDER 消息的 ToolCallBlock.id，全局（全树）无
-        #    tool_call_id 匹配的 TOOL 消息者，经 chain.insert 合成占位消息
-        #    挂树**落盘**封闭配对（消息行 + 邻接调整记录一并写回，占位出现在
-        #    “调用之后、既有后续之前”的链上位置）：
-        #    Message(kind=TOOL, tool_call_id=<孤立调用 id>,
-        #            tool_status="error", synthetic=True,
-        #            content=[TextBlock(占位说明)])
-        #    （不再是合成 ToolResultBlock；content 为纯内容块）
-        answered = {m.tool_call_id for m in self._messages.values()
-                    if m.kind is MessageKind.TOOL}
-        orphans: list[tuple[str, str]] = []   # (provider 消息 id, 孤立调用 id)，按行序确定序
-        for mid in order:
-            m = self._messages.get(mid)
-            if m is None or m.kind is not MessageKind.PROVIDER:
+        # ② 异步加载核心状态袋（child_ids 等）
+        await self._core_state._load()
+        self._core_state._persisted.setdefault("child_ids", {})
+
+        # ①b 孤立 tool_call 合成占位（按插入顺序扫描 PROVIDER 消息）
+        answered = {
+            m.tool_call_id
+            for m in self._messages.values()
+            if m.kind is MessageKind.TOOL
+        }
+        orphans: list[tuple[str, str]] = []
+        for m in list(self._messages.values()):
+            if m.kind is not MessageKind.PROVIDER:
                 continue
             for block in m.content:
                 if isinstance(block, ToolCallBlock) and block.id not in answered:
-                    orphans.append((mid, block.id))
+                    orphans.append((m.id, block.id))
         for provider_id, call_id in orphans:
             placeholder = Message(
-                # 确定性 id（审查修复）：同一孤立调用每次恢复合成同一 id——
-                # 恢复后继续对话的新消息以 parent_id=占位.id 落盘，二次恢复时
-                # 占位落回同一 id，parent 链自愈；随机 id 会让旧子消息悬空、
-                # 重放后历史静默截断
                 id=f"synthetic-{call_id}",
-                kind=MessageKind.TOOL, tool_call_id=call_id,
-                tool_status="error", synthetic=True,
-                content=[TextBlock(
-                    text=f"tool call {call_id} result is missing (the tool crashed mid-execution, "
-                         "or the result message was removed); "
-                         "placeholder message synthesized on restore.")])
-            # 落盘封闭（树内永远成对的恢复期保障）：insert 把占位挂在调用直接
-            # 后继并持久化邻接调整（既有子消息重挂到占位之下，各自子树随之整体
-            # 移动）；已落盘的占位在 answered 中，二次恢复不重复合成
-            self.chain.insert(provider_id, placeholder)
-            if self.current_head_id == provider_id:
-                # provider 消息本是分支尾：占位消息成为新尾，head 随之上移
-                # （写袋——head 以袋为准）
-                self._core_state["current_head_id"] = placeholder.id
-        # ③ 读 state.jsonl（_state_bag._store.replay()）逐键重放进默认袋
-        #    （直写 _persisted 绕过写通道；无 schema：持久化键
-        #    无论登记与否一律装袋——逐键覆盖 register 的初值
-        #    是“已持久值优先”语义的天然结果（D4）；child_ids 已在 core 袋
-        #    重放中装袋——core 袋唯一真值，无内存镜像）
-        persisted = self._state_bag._persisted
-        for record in list(self._state_bag._store.replay()):
-            op = record.get("op")
-            if op == "set":
-                persisted[record["key"]] = record["value"]
-            elif op == "delete":
-                persisted.pop(record["key"], None)
-            # 未知行形态（meta 已被 replay 吸收）静默跳过
-        # ④ 压缩三时点①：恢复重放后请求双袋全量压缩
-        #    （_maybe_compact(force=True)；物理重写在 drain 任务）
-        self._core_state._maybe_compact(force=True)
-        self._state_bag._maybe_compact(force=True)
-        # ⑤ 派生运行时结构（cron 定时器等）由随后的 after_recover 钩子重建
+                kind=MessageKind.TOOL,
+                tool_call_id=call_id,
+                tool_status="error",
+                synthetic=True,
+                content=[
+                    TextBlock(
+                        text=(
+                            f"tool call {call_id} result is missing (the tool crashed mid-execution, "
+                            "or the result message was removed); "
+                            "placeholder message synthesized on restore."
+                        )
+                    )
+                ],
+            )
+            new_head = placeholder.id if self._current_head_id == provider_id else UNSET
+            self.chain._insert_with_head(provider_id, placeholder, new_head=new_head)
+
+        # ③ 异步加载默认业务状态袋
+        await self._state_bag._load()
 
     # ────────────────────────── 消息进入与等待 ────────────────────────────
 
@@ -2028,6 +2036,8 @@ class Agent:
             - :meth:`cancel_queued` —— 撤回未出队消息。
             - :meth:`side_query` —— 副线路径。
         """
+        if self._persistence_fault is not None:
+            raise self._persistence_fault
         blocks: list[ContentBlock]
         if isinstance(content, str):
             blocks = [TextBlock(text=content)]   # str 自动打包
@@ -2232,16 +2242,9 @@ class Agent:
         return True
 
     def _next_message_id(self) -> str:
-        """铸造下一条消息 id（内部 API，不属稳定契约）。
-
-        按 Agent 的自增序列号：计数器存 core 状态袋 ``message_seq`` 键
-        （持久化，恢复重放自动续接——tombstone 与物理压缩不影响），
-        每次铸造 +1 写透，返回纯数字字符串。显式给定的消息 id 不经
-        本方法，铸造方负责先查 ``_messages`` 冲突。
-        """
-        seq = self._core_state.get("message_seq", 0) + 1
-        self._core_state["message_seq"] = seq   # 写透（D7 末行合并）
-        return str(seq)
+        """铸造下一条消息 id（单调递增高水位，权威随 ``MessageTreeCommit`` 落盘）。"""
+        self._message_seq += 1
+        return str(self._message_seq)
 
     def _next_task_id(self) -> str:
         """铸造下一个后台任务注册键（内部 API）：纯内存自增，进程内单调不复用。"""
@@ -2867,9 +2870,12 @@ class Agent:
         if message_id not in self._messages:
             self.chain.remove(message_id)   # KeyError 由 chain.remove 抛出
             return
-        if message_id == self.current_head_id:
-            self._core_state["current_head_id"] = self._messages[message_id].parent_id
-        self.chain.remove(message_id)
+        new_head = (
+            self._messages[message_id].parent_id
+            if message_id == self._current_head_id
+            else UNSET
+        )
+        self.chain._remove_with_head(message_id, new_head=new_head)
 
     def pop(self) -> str | None:
         """删除 ``current_head_id`` 指向的消息，head 回退到其亲节点。
@@ -2924,14 +2930,31 @@ class Agent:
 
         .. seealso:: :meth:`pop`、:meth:`branch`
         """
+        prev_seq = self._message_seq
+        prev_id = msg.id
+        prev_parent = msg.parent_id
         if msg.id is None:
             msg.id = self._next_message_id()   # 挂树前铸造（回合内 PROVIDER/TOOL 消息的主要铸造点）
         if msg.id in self._messages:
+            self._message_seq = prev_seq
+            msg.id = prev_id
             raise ValueError(msg.id)
-        msg.parent_id = self.current_head_id
+        msg.parent_id = self._current_head_id
+        try:
+            self._commit_tree(
+                MessageTreeCommit(
+                    ops=(AppendMessageOp(msg),),
+                    head=msg.id,
+                    message_seq=self._message_seq,
+                )
+            )
+        except Exception:
+            self._message_seq = prev_seq
+            msg.id = prev_id
+            msg.parent_id = prev_parent
+            raise
         self._messages[msg.id] = msg
-        self._persist_message(msg)
-        self._core_state["current_head_id"] = msg.id   # 热路径：head 落盘（D7，末行合并压物理写）
+        self._current_head_id = msg.id
         return msg.id
 
     def branch(self, msg: Message, parent_id: str | None = None) -> str:
@@ -2977,23 +3000,7 @@ class Agent:
 
         .. seealso:: :meth:`remove`、:meth:`MessageChain.remove_by_tags`
         """
-        ancestors: list[str] = []
-        head_id = self.current_head_id
-        if head_id is not None:
-            cursor = head_id
-            while cursor is not None:
-                ancestors.append(cursor)
-                m = self._messages.get(cursor)
-                if m is None:
-                    break
-                cursor = m.parent_id
-        removed = self.chain.remove_by_tags(tags)
-        # head 已被删 → 回退到祖先链首个仍存活者（含 head 本身仍存活的情形）
-        if head_id is not None and head_id not in self._messages:
-            new_head = next(
-                (aid for aid in ancestors if aid in self._messages), None)
-            self._core_state["current_head_id"] = new_head
-        return removed
+        return self.chain._remove_by_tags_with_head(tags, compute_head=True)
 
     # ────────────────────────── fork 与暂停 ───────────────────────────────
 
@@ -3076,7 +3083,8 @@ class Agent:
         if (context.target_message_id is not None
                 and context.target_message_id not in self._messages):
             raise ValueError(context.target_message_id)   # 非 None 目标须在树（含已被 chain.remove 移除的 id）
-        self._core_state["current_head_id"] = context.target_message_id   # 纯上下文操作：只切换游标（落盘）；None = 悬置
+        self._commit_tree(MessageTreeCommit(ops=(), head=context.target_message_id))
+        self._current_head_id = context.target_message_id   # 纯上下文操作：只切换游标（落盘）；None = 悬置
 
     def pause(self) -> None:
         """协作式暂停：关闭工作循环 gate。
@@ -3207,6 +3215,8 @@ class Agent:
         链尾；head 在结果消息上时 insert 已把结果重挂到封闭之后（链尾
         不变），head 已 fork 离开时不动。
         """
+        if self._persistence_fault is not None:
+            return
         answered: set[str] = set()
         for mid in turn.message_ids:
             msg = self._messages.get(mid)
@@ -3216,20 +3226,37 @@ class Agent:
             msg = self._messages.get(mid)
             if msg is None or msg.kind is not MessageKind.PROVIDER:
                 continue
+            orphan_blocks = [
+                block
+                for block in msg.content
+                if isinstance(block, ToolCallBlock) and block.id not in answered
+            ]
+            if not orphan_blocks:
+                continue
             after_id = msg.id
-            for block in msg.content:
-                if isinstance(block, ToolCallBlock) and block.id not in answered:
-                    closure = Message(kind=MessageKind.TOOL,
-                                      tool_call_id=block.id,
-                                      tool_status="cancelled", content=[])
+            advance_head = self._current_head_id == msg.id
+            for idx, block in enumerate(orphan_blocks):
+                closure = Message(
+                    kind=MessageKind.TOOL,
+                    tool_call_id=block.id,
+                    tool_status="cancelled",
+                    content=[],
+                )
+                is_last = idx == len(orphan_blocks) - 1
+                if advance_head and is_last:
+                    # 先确定 closure.id，将插入与 head 推进打包进同一原子提交
+                    prev_seq = self._message_seq
+                    closure.id = self._next_message_id()
+                    try:
+                        after_id = self.chain._insert_with_head(
+                            after_id, closure, new_head=closure.id
+                        )
+                    except Exception:
+                        self._message_seq = prev_seq
+                        raise
+                else:
                     after_id = self.chain.insert(after_id, closure)
-                    turn.message_ids.append(after_id)
-            if after_id != msg.id and self.current_head_id == msg.id:
-                # 该 provider 有封闭产出且 head 恰停在它上面（批跳 / 取消响应：
-                # 无任何结果消息）——封闭是新链尾，head 随之上移（写袋——head
-                # 以袋为准）；head 在结果消息上（insert 已重挂、链尾不变）或已
-                # fork 离开时不动
-                self._core_state["current_head_id"] = after_id
+                turn.message_ids.append(after_id)
 
     async def cancel(self) -> None:
         """协作式终止整个 Agent：全部执行条目 abort + 当前回合退出信号。
@@ -3357,59 +3384,30 @@ class Agent:
 
     # ────────────────────────── 子 Agent ──────────────────────────────────
 
-    async def create_subagent(self, agent_type: str, *, name: str | None = None,
-                              **kwargs: Any) -> Agent:
-        """干净构造入口：创建并持有子 Agent 实例。
-
-        .. rubric:: 功能介绍
-
-        直接委托 ``runtime.create_agent``，把 ``agent_type`` 与
-        ``**kwargs`` 原样透传、``parent_id`` 固定为 ``self.node_id``
-        ——不提供别的，只提供“自己
-        的 ``node_id`` 作为 ``parent_id``”。可选 ``name`` 为子代起语义
-        名（登记进 ``child_ids``，供 ``invoke_subagent(resume=...)`` 按名
-        续接；语义名只存在亲代侧表中，子实例不自持名字）。
-
-        与 :meth:`invoke_subagent` 的分工：本方法不做
-        ``SubagentEntry.resolve()``、不经过 ``on_subagent_invoke`` /
-        ``on_subagent_returns`` 钩子（仅走创建管线的 ``before_create`` /
-        ``after_create``）、不支持 ``resume`` 续接——适合“创建并持有
-        实例”的钩子回调 / 外部代码 / 回合内工具。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            child = await self.create_subagent("payment", order_id="456")
-            result = await child.query("发起退款")
-
-        .. rubric:: 行为要点
-
-        - ``agent_type`` 是字符串类型名，由 ``get_agent_class`` 惰性解析
-          为 Agent 类。
-        - 创建即注册（``_nodes``）+ 进入 ``_children`` + provide 链可
-          上溯到本实例。
-        - ``name`` 非空时创建成功后登记 ``child_ids[name] = node_id``
-          并写透核心袋（整表覆写一行，末行合并防膨胀）；未命名子 Agent
-          不入表。
-        - 生命周期：调用方自行管理——默认存续（agent 池），显式
-          ``destroy()`` 或随亲节点销毁。
-        - 异常（类型名解析失败 / PENDING 检查失败等）原样上抛，亲代 Agent
-          状态不变。
-
-        .. seealso::
-
-            - :meth:`invoke_subagent` —— 带 resolve + 唤起钩子的包装。
-            - :meth:`flowing.runtime.Runtime.create_agent` —— 真正执行
-              创建的唯一代码路径。
-        """
+    async def create_subagent(
+        self,
+        agent_type: str,
+        *,
+        name: str | None = None,
+        agent_config: AgentConfig | None = None,
+        **kwargs: Any,
+    ) -> Agent:
+        """干净构造入口：创建并持有子 Agent 实例。"""
         child = await self.runtime.create_agent(
-            agent_type, parent_id=self.node_id, **kwargs)   # 直接委托，仅提供 parent_id
-        self._children[child.node_id] = child   # 进入生命周期子树（node_id 为 key；创建即注册由 create_agent 管线完成）
-        if name is not None:   # 语义名 -> agent_id 登记并写透（未命名子 Agent 不入表；语义名只存在亲代侧本表，子实例不自持）
-            ids = dict(self.child_ids)   # core 袋唯一真值（D7 property 透传）
-            ids[name] = child.node_id
-            self._core_state["child_ids"] = ids   # 写透整表进核心袋（末行合并防膨胀）
+            agent_type,
+            parent_id=self.node_id,
+            agent_config=agent_config,
+            **kwargs,
+        )
+        self._children[child.node_id] = child
+        if name is not None:
+            if child._persistence_policy.ephemeral and not self._persistence_policy.ephemeral:
+                # 持久亲代节点不把临时子 Agent 写入持久 _core_state["child_ids"]
+                self._ephemeral_child_ids[name] = child.node_id
+            else:
+                ids = dict(self._core_state.get("child_ids", {}))
+                ids[name] = child.node_id
+                self._core_state["child_ids"] = ids
         return child
 
     async def invoke_subagent(
@@ -4583,7 +4581,7 @@ class Agent:
         return AgentSnapshot(
             node_id=self.node_id,
             parent_id=self._parent_id,
-            agent_type=self.runtime._agent_pool[self.node_id]["agent_type"],   # 池元数据中的类型名字符串（恢复依据；Agent 已无 name 机制字段，契约见 flowing.snapshot）
+            agent_type=self._agent_type,   # 实例自身持有的类型名（兼容 ephemeral 实例，不再直查 _agent_pool）
             paused=self.paused,
             messages=(MessageTreeInfo(count=len(self._messages), head_id=self.current_head_id)
                       if _want("messages") else None),
@@ -4633,6 +4631,26 @@ class Agent:
         任务不在本兜底帧重试或重建。
         """
         while True:
+            if self._persistence_fault is not None:
+                # 持久化致命故障后停止消费新回合，把残余等待者安全收尾
+                for fut in list(self._pending_turns.values()):
+                    if not fut.done():
+                        fut.set_result(
+                            TurnResult(
+                                turn=TurnContext(started_at=datetime.now(), message_ids=[]),
+                                final_text="",
+                                status="error",
+                                token_usage=None,
+                                finish_reason=f"persistence_error:{type(self._persistence_fault).__name__}",
+                            )
+                        )
+                self._pending_turns.clear()
+                _logger.error(
+                    "agent %s: stopping _work_loop due to fatal persistence fault: %r",
+                    self.node_id,
+                    self._persistence_fault,
+                )
+                return
             await self._pause_gate.wait()      # 检查点 ①：dequeue 前（仅 pause）
             msgs: list[Message] | None = None
             waiters: list[asyncio.Future[TurnResult] | None] = []
@@ -4641,15 +4659,24 @@ class Agent:
                 waiters = [self._pending_turns.pop(m.id, None) for m in msgs]
                 await self._run_turn(msgs, waiters)
             except Exception:
-                # 回合内部异常先经 _run_turn 的 finally 交付；此处只补覆盖入口 /
-                # 收尾早崩留下的残余 waiter。done 守卫保证两条路径幂等。
                 self.current_turn = None
                 for fut in waiters:
                     if fut is not None and not fut.done():
-                        fut.set_result(TurnResult(
-                            turn=TurnContext(started_at=datetime.now(), message_ids=[]),
-                            final_text="", status="cancelled", token_usage=None,
-                            finish_reason="cancelled"))
+                        if self._persistence_fault is not None:
+                            fut.set_result(
+                                TurnResult(
+                                    turn=TurnContext(started_at=datetime.now(), message_ids=[]),
+                                    final_text="",
+                                    status="error",
+                                    token_usage=None,
+                                    finish_reason=f"persistence_error:{type(self._persistence_fault).__name__}",
+                                )
+                            )
+                        else:
+                            fut.set_result(TurnResult(
+                                turn=TurnContext(started_at=datetime.now(), message_ids=[]),
+                                final_text="", status="cancelled", token_usage=None,
+                                finish_reason="cancelled"))
                 _logger.exception(
                     "agent %s: %s crashed (messages=%s, waiters=%d)",
                     self.node_id, "dequeue" if msgs is None else "turn",
@@ -4955,12 +4982,30 @@ class Agent:
             # raise 保留 handler 内层 traceback；普通异常落 _work_loop 的
             # turn crashed 日志，CancelledError 照常传播）；异常路径交付
             # 不暴露真实 turn（expose_turn=False，合成空载体）
+            hook_exc: BaseException | None = None
+            flush_exc: BaseException | None = None
+            expose_turn = True
             try:
-                await self.hooks.after_turn.dispatch(self, turn)   # 所有路径唯一收尾观察点；handler 读 turn.aborted 分流
-            except BaseException:
-                _finish(expose_turn=False)
-                raise
-            _finish()
+                await self.hooks.after_turn.dispatch(self, turn)
+            except BaseException as exc:
+                hook_exc = exc
+                expose_turn = False
+            # 5b.5 回合末持久化屏障（per_turn 模式，无论 after_turn 是否异常、无论是否 aborted，
+            # 必须在 _finish 交付 TurnResult 之前执行；仅 CancelledError 跳过以免阻断销毁取消）
+            if self._flush_mode == "per_turn" and not isinstance(hook_exc, asyncio.CancelledError):
+                try:
+                    await self._flush_all_stores()
+                except BaseException as exc:
+                    self._persistence_fault = exc
+                    flush_exc = exc
+                    error = exc
+                    intercepted = False
+                    expose_turn = False
+            _finish(expose_turn=expose_turn)
+            if flush_exc is not None:
+                raise flush_exc
+            if hook_exc is not None:
+                raise hook_exc
 
     async def _append_message(self, msg: Message, turn: TurnContext) -> None:
         """消息挂树 + 落盘统一入口（内部 API）。
@@ -4976,38 +5021,13 @@ class Agent:
         self.push(msg)                             # 核心写路径：parent_id → _messages → 落盘 → head 前移
         turn.message_ids.append(msg.id)            # 记 turn 索引
 
-    def _persist_message(self, msg: Message) -> None:
-        """提交一条完整消息落盘（内部 API；write-behind：同步排队即返）。
-
-        序列化 ``msg`` 为消息行（含 ``id`` / ``parent_id`` / ``turn_end`` /
-        ``partial`` 等）→ ``self._tree_store.submit(行)``——同步返回不代表
-        已落盘（产生即排队）。墓碑压缩由 ``FileRecordStore`` drain 任务在
-        队列排空后自主触发。store 已进入 poison 态（写入过程中首次
-        落盘失败后进入的状态，此后每次提交同步重抛同一异常）时本方法
-        同步重抛首次落盘异常（错误在挂树现场爆出，而非静默分叉）。副线
-        消息不经过本方法。
-        """
-        # 序列化 msg 为消息行 dict -> self._tree_store.submit(行)
-        # （同步排队即返；poison 态时 submit 重抛首次落盘异常）
-        # X2 冻结点：to_record 是消息 ↔ 行的唯一序列化点（flowing.message）
-        self._tree_store.submit(to_record(msg))
-
-    def _persist_tree_record(self, record: dict) -> None:
-        """提交一条变更记录行落盘（内部 API；tombstone / update / move）。
-
-        :class:`flowing.message.MessageChain` 五 op 的落盘通道：与
-        :meth:`_persist_message` 共用同一 ``_tree_store`` 队列——消息行与
-        变更行在同一 FIFO 中按提交序落盘，重放时按行序应用。``record``
-        约定字段：``{"type": "tombstone", "id": ...}`` （tombstone 即
-        删除标记行，重放时移除对应消息）/
-        ``{"type": "update", "id": ..., "content": [...]}`` /
-        ``{"type": "move", "id": ..., "parent_id": ...}``；``insert`` 的
-        邻接调整对被重挂的每个子消息各提交一条 ``move`` 行。排队语义 /
-        poison 重抛与 :meth:`_persist_message` 相同。不校验 record 语义
-        （哪条消息该删、环检测等是 ``MessageChain`` 的职责）；不改变内存
-        权威（op 已先改内存）。
-        """
-        self._tree_store.submit(record)   # 与消息行同一 FIFO，按提交序落盘
+    def _commit_tree(self, commit: MessageTreeCommit) -> None:
+        """向 ``_tree_store`` 提交一次原子 ``MessageTreeCommit``（同步入队；poison 态重抛并标故障）。"""
+        try:
+            self._tree_store.commit(commit)
+        except BaseException as exc:
+            self._persistence_fault = exc
+            raise
 
     def _render_subagent_catalog(self) -> str:
         """渲染 ``<available_subagents>`` catalog 块（内部 API）。

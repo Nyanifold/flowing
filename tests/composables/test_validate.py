@@ -726,6 +726,7 @@ async def test_enqueued_source_list_and_glob(tmp_path):
             await agent.message("bad", source="peer_b")
     finally:
         await agent.destroy()
+        await runtime.shutdown()
 
     runtime, provider = make_composables_harness(tmp_path,
                                                  agent_cls=SimpleAgent)
@@ -741,6 +742,7 @@ async def test_enqueued_source_list_and_glob(tmp_path):
         assert result.status == "completed"
     finally:
         await agent.destroy()
+        await runtime.shutdown()
 
 
 async def test_enqueued_source_empty_string_only_gates_unsourced(tmp_path):

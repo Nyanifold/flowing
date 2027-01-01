@@ -15,6 +15,7 @@ Subpackages
    flowing.builtins
    flowing.composables
    flowing.interfaces
+   flowing.persistence
    flowing.plugins
    flowing.providers
 
@@ -113,14 +114,6 @@ flowing.paths module
 --------------------
 
 .. automodule:: flowing.paths
-   :members:
-   :show-inheritance:
-   :undoc-members:
-
-flowing.persistence module
---------------------------
-
-.. automodule:: flowing.persistence
    :members:
    :show-inheritance:
    :undoc-members:

@@ -288,7 +288,7 @@ async def test_t45_agents_matches_repl_helper(project_ok, persist_dir, monkeypat
         assert second.node_id not in runtime._nodes
 
         listed = (await handle.client.get("/agents")).json()
-        records = {rec["agent_id"]: rec for rec in _list_agent_records(runtime)}
+        records = {rec["agent_id"]: rec for rec in await _list_agent_records(runtime)}
         assert {item["agent_id"] for item in listed} == set(records) == {
             "root", second.node_id}
         for item in listed:
@@ -597,7 +597,7 @@ async def test_debug_inspect_mutate_and_eval(project_ok, persist_dir, monkeypatc
     handle = await start_http(monkeypatch, serve_mod, cmd_serve, project_ok, persist_dir)
     try:
         agent = await handle.runtime.get_agent("root")
-        agent.register_state("notes")
+        await agent.register_state("notes")
 
         # 1. state 读写删
         r = await handle.client.patch(

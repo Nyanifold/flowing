@@ -37,7 +37,7 @@ layer behavior is determined by its implementation.
 
 ```python
 # main.py
-runtime.install(SkillPlugin())   # must come before the first mount (installing late has no effect on already-created agents)
+runtime.install(SkillPlugin())   # must be called before Runtime startup (or the first mount)
 ```
 
 ```yaml

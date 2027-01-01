@@ -17,7 +17,7 @@ recorded inputs, and output inline.
 | configuration-file precedence | the resolution order of the three model files: `FLOWING_PROVIDERS_PATH` / `FLOWING_MODELS_PATH` / `FLOWING_MODEL_TAGS` environment variables > the default user configuration home; `set_providers` etc. override programmatically before mount |
 | three tiers of forgetting | destroy (drop the instance, keep the records) → archive (remove from the registry, keep the files) → physical deletion (not provided by the framework) |
 | `archive_orphans()` | archives pool entries whose parent is dangling (orphans left behind by crashes) |
-| `_unstable` | experimental namespace: the feature is settled but the interface / format is not frozen; it may change or be removed in any version, and downstream projects must not depend on it |
+| `LoggingPlugin` | built-in hook-chain logging plugin (`flowing.plugins.logging`) forwarding structured observation records through pluggable one-way `LogSink` targets, decoupled from persistence |
 
 ## Goals
 
@@ -65,11 +65,7 @@ alternate configurations are included below.
 
 ### Observation and logging
 
-`snapshot()` pulls in two levels (4-8): it is the most stable entry point
-for runtime observation. Structured log persistence remains experimental —
-**boundary statement**: `_unstable` is not part
-of the cross-version stable contract; the format may change, and published
-downstream artifacts must not depend on it.
+`snapshot()` pulls in two levels (4-8) as the primary runtime state-auditing channel. Structured hook-chain logging is provided by the built-in `flowing.plugins.logging` plugin (`LoggingPlugin` + `use_logging`), forwarding records through pluggable one-way `LogSink` targets (`FileLogSink`, `DatabaseLogSink`, `ConsoleLogSink`, `StdlibLogSink`) isolated from core persistence.
 
 ## Out of scope
 
@@ -100,7 +96,7 @@ $ uv run python demo_ops.py
 == ④ Snapshot audit ==
    nodes=['agent-main', 'runtime-0']
    config_overrides={'agent.timeout': 90}
-   crash drill (kill -9 → restart recovery) is covered in 4-1; structured logging remains experimental and its format is not frozen
+   crash drill (kill -9 → restart recovery) is covered in 4-1; structured logging is provided by flowing.plugins.logging via pluggable LogSink targets
 ```
 
 The crash drill (kill -9 → restart recovery → replay of a half-finished
@@ -234,7 +230,7 @@ async def main() -> None:
     print(f"   nodes={sorted(snapshot.nodes)}")
     print(f"   config_overrides={snapshot.config_overrides}")
     print("   crash drill (kill -9 → restart recovery) is covered in 4-1; "
-          "structured logging remains experimental and its format is not frozen")
+          "structured logging is provided by flowing.plugins.logging via pluggable LogSink targets")
     await runtime.shutdown()
 
 
@@ -255,5 +251,4 @@ text as input or output.
    application code can override them programmatically.
 3. Forgetting has three tiers: destroy, archive, and application-managed
    physical deletion; `archive_orphans()` handles orphan entries.
-4. `snapshot()` is the primary observation channel, and applications must
-   respect the unstable boundary of `_unstable`.
+4. `snapshot()` is the primary state-observation channel; use the built-in `flowing.plugins.logging` plugin for structured hook logging.

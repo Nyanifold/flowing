@@ -125,13 +125,14 @@ JSON 可序列化；``_provided`` 的值内容（凭证等敏感值）绝不进�
 from __future__ import annotations   # 注解延迟求值，配合 TYPE_CHECKING 破注解级循环边
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import secrets
 import warnings
 
-from collections.abc import Awaitable, Callable, Generator, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, MutableMapping
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -140,13 +141,32 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from ruamel.yaml import YAML   # 与 flowing.model 同一 yaml 库选型
 
-from flowing.persistence import FileRecordStore, StateView
+from flowing.persistence import (
+    AgentConfig,
+    AgentPoolEntry,
+    AgentStorageSummary,
+    BackendRegistry,
+    FilePersistenceBackend,
+    FlushMode,
+    MemoryPersistenceBackend,
+    NoopPersistenceBackend,
+    PersistenceBackend,
+    PersistencePolicy,
+    StateView,
+)
+from flowing.persistence.contracts import VALID_FLUSH_MODES
+from flowing.persistence.validation import (
+    RESERVED_RUNTIME_STATE_NAMES,
+    validate_state_name,
+)
 from flowing.errors import (
+    BackendNotFoundError,
     ConfigNamespaceConflictError,
     ConfigNotReadyError,
     DependencyError,
     MissingFieldError,
     MissingProvideError,
+    PersistencePolicyError,
     ResourceNameConflictError,
     ResourceNotFoundError,
     UnknownHookPointError,
@@ -186,17 +206,10 @@ _FRAMEWORK_CONFIG_DEFAULTS: dict[str, Any] = {
 :meth:`Runtime.get_config` 的行为要点）。内部 API，不属稳定契约。
 """
 
-_POOL_META_KEYS: tuple[str, ...] = (
-    "agent_type", "parent_agent_id", "created_at", "args",
-)
-"""身份四键（agent_type / parent_agent_id / created_at / args）：create
-管线整写进 agent 自己 session 目录的 ``meta.json`` （JSON 整写、非状态）；
-池扫描 / 跨进程恢复经 ``_read_pool_meta`` 读回重建 ``_agent_pool`` 条目。
-内部 API，不属稳定契约。
-"""
-
 _current_project_root: ContextVar[Path | None] = ContextVar(
     "_current_project_root", default=None)
+_held_agent_locks: ContextVar[frozenset[tuple[int, str]]] = ContextVar(
+    "_held_agent_locks", default=frozenset())
 """``@`` 项目根上下文的载体（内部 API，不属稳定契约）。
 
 ``launch`` 用 ``.set(Path(path).resolve())`` 登记、``.reset(token)`` 复位；
@@ -286,6 +299,8 @@ async def launch(
         mod = importlib.util.module_from_spec(spec)   # type: ignore[union-attr]
         spec.loader.exec_module(mod)   # type: ignore[union-attr]
         runtime: Runtime = await mod.main(**kwargs)   # **kwargs 原样透传，不做参数变换
+        if runtime._lifecycle not in ("CLOSING", "CLOSED"):
+            await runtime.start()   # 在复位 @ 上下文前确保两阶段启动已完成
         return runtime
     finally:
         _current_project_root.reset(token)   # main() 返回后复位；已 spawn 的子 Task 已继承正确值
@@ -377,6 +392,10 @@ def _check_pending(instance: "Agent", agent_type: str) -> None:
 # ``ProvideNode`` 协议与 ``inject_from`` 统一上溯算法的定义在
 # ``flowing.provide``；此处为 import + 再导出（``__all__`` 保留），
 # ``flowing.runtime.ProvideNode`` / ``flowing.runtime.inject_from`` 同样可用。
+
+
+class _AutoIdCollision(Exception):
+    """内部信号：自动分配的 node_id 撞上既有池条目、归档墓碑或文件目录，需重抽后缀。"""
 
 
 class Runtime:
@@ -477,11 +496,8 @@ class Runtime:
     """Resource 注册存储（name → 任意实例）；生命周期跨 Agent，独立于 provide 链。
     内部 API，不属稳定契约。
     """
-    _agent_pool: dict[str, dict[str, Any]]
-    """agent 池注册表：``agent_id → {agent_type, parent_agent_id, created_at, args}``；
-    池 key 的唯一权威来源是全局 ``core`` 名录（见 ``archive_agent`` /
-    ``recover_agent``）；value 是元数据不是实例。内部 API，不属稳定契约。
-    """
+    _agent_pool: dict[str, AgentPoolEntry]
+    """agent 池注册表：``agent_id → AgentPoolEntry``（唯一权威来源为 ``pool_backend``）。内部 API。"""
     agent_registry: AgentRegistry
     """子 Agent 类型注册表（``ns::注册名`` → Agent 类；裸名视图 =
     ``default::`` / ``builtin::``，见 :class:`flowing.agent_registry.AgentRegistry`）；
@@ -489,17 +505,35 @@ class Runtime:
     每个 Runtime 持有一个实例。
     """
     _states: dict[str, StateView]
-    """全局持久化状态命名空间表（命名空间 → ``StateView``）；
-    ``register_state`` 写入（创建即 replay）、``states`` property 暴露
-    （含 ``core`` + ``default`` 两个框架自登记的内建命名空间）。
-    内部 API，不属稳定契约。
-    """
+    """全局持久化状态命名空间表（命名空间 → ``StateView``）；``start()`` 后包含 ``core`` 与 ``default``。内部 API。"""
+    _state_backends: dict[str, str]
+    """已打开的 Runtime 全局状态命名空间所绑定的后端名。内部 API。"""
     _persist_dir: Path
-    """持久化根目录；构造时固化（``Runtime(persist_dir=...)`` 指定，显式
-    指定即建目录；缺省 ``<cwd>/.flowing`` 推迟到首个持久化动作才建）。
-    构造后不可更改；只读访问经 :attr:`persist_dir`。内部 API，不属稳定
-    契约。
-    """
+    """默认本地文件后端的持久化根目录（启动前可通过 ``set_persist_dir`` 修改，进入 ``STARTING_CORE`` 后冻结）。内部 API。"""
+    _domain_id: str
+    """项目/持久化域稳定标识（默认 ``"default"``，进入 ``STARTING_CORE`` 后冻结）。内部 API。"""
+    _backend_registry: BackendRegistry
+    """具名持久化后端注册表（默认预注册 ``"file"`` / ``"memory"`` / ``"noop"``）。内部 API。"""
+    _pool_backend_name: str
+    """托管 ``_agent_pool`` 的后端名（必须 ``supports_pool=True``）。内部 API。"""
+    _default_agent_config: AgentConfig
+    """Runtime 级默认 Agent 配置（4 级配置继承最底层）。内部 API。"""
+    _agent_routes: dict[str, AgentConfig]
+    """按 ``agent_type`` 路由的 Agent 配置覆盖表（4 级配置继承第 2 级）。内部 API。"""
+    _runtime_state_routes: dict[str, str]
+    """Runtime 全局状态命名空间路由表（namespace → backend_name）。内部 API。"""
+    _lifecycle: str
+    """两阶段启停状态机：``NEW → STARTING_CORE → STARTING_PLUGINS → RUNNING → CLOSING → CLOSED``。内部 API。"""
+    _start_task: asyncio.Task[None] | None
+    """单次共享启动任务句柄。内部 API。"""
+    _shutdown_task: asyncio.Task[None] | None
+    """单次共享关闭任务句柄。内部 API。"""
+    _started_plugins: list[Any]
+    """已成功完成 ``plugin.start()`` 的插件列表（用于失败逆序回滚）。内部 API。"""
+    _agent_locks: dict[str, list[Any]]
+    """进程内 per-``agent_id`` 生命周期互斥锁表（带引用计数清理）。内部 API。"""
+    _agent_display_names: dict[str, str | None]
+    """运行期界面展示名映射（供 serve ``PATCH /agents/{id}``，不篡改持久池）。内部 API。"""
     _model_tags_path: Path | None
     """模型标签文件路径（默认 ``~/.flowing/model-tags.yaml``，``FLOWING_MODEL_TAGS``
     环境变量优先；``set_model_tags`` 可编程覆盖）。模型标签是模型解析的
@@ -542,95 +576,28 @@ class Runtime:
         *,
         project_root: str | Path | None = None,
         persist_dir: str | Path | None = None,
+        domain_id: str = "default",
+        persistence_backends: Mapping[str, PersistenceBackend] | None = None,
+        default_agent_config: AgentConfig | None = None,
+        agent_routes: Mapping[str, AgentConfig] | None = None,
+        pool_backend: str = "file",
     ) -> None:
-        """构造 Runtime（同步）；``project_root`` 显式给定，或由 launch 的 ``@`` 上下文绑定。
-
-        .. rubric:: 功能介绍
-
-        两条创建路径共用本构造器：``launch`` 路径由子项目 ``@/main.py``
-        的 ``main()`` 在已登记的 ``@`` 上下文内调用；嵌入路径由宿主进程
-        显式传 ``project_root`` 直接构造（不需要 ``main.py`` 与 ``@``
-        上下文）。构造时固化 ``project_root`` 与持久化根（``persist_dir``
-        参数）、初始化全部空存储、执行 Provider 候选清单与 agent 池的
-        扫描（不实例化——懒加载原则，重量级初始化推迟到首次使用）。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            class MyRuntime(Runtime): ...          # 可任意子类化
-
-            async def main() -> Runtime:
-                runtime = MyRuntime()              # @ 自动绑定
-                return runtime
-
-        .. code-block:: python
-
-            # 嵌入宿主进程：不走 launch、不需要 main.py
-            # @ 上下文完全未登记；project_root 显式给定，str / Path 均可
-            runtime = Runtime(project_root="/srv/my-app", persist_dir="@/sessions")
-            runtime.install(SomePlugin())
-            await runtime.mount("@/agents/root.fya", agent_id="agent-main")
-            await runtime            # 阻塞至 shutdown()
-
-        .. rubric:: 行为要点
-
-        - 前置条件：``project_root`` 显式给定，或 ``_current_project_root``
-          已登记（即在 ``launch`` 的调用栈内）；两者皆无抛 ``RuntimeError``。
-          显式给定优先于 ``@`` 上下文，归一化为绝对 ``Path`` 后固化。
-        - ``@/`` 是 fya 装配与项目文件引用的正式契约：``@/`` 前缀路径
-          全程锚实例 ``project_root``（显式模式同样成立，
-          ``resolve_path`` / ``persist_dir`` / fya 工具与 skills 引用一致）。
-          对手写 Python 类不做承诺：``source_file`` 推算属定义期尽力而为
-          （类定义早于 Runtime 实例），需要文件上下文时应显式赋值
-          ``source_file``。
-        - 构造期副作用仅限：固化 ``project_root`` 与持久化根（``persist_dir``
-          显式指定时即建目录）、初始化空存储、核心内置工具注册
-          （``subagent-invoke`` / ``finish``）、扫描 providers.yaml 构建
-          Provider 候选清单、扫描持久化目录构建 agent 池注册表。不
-          实例化任何 Provider 或 Agent。
-        - 一进程可构造多个实例（显式 ``project_root`` 或各自 Task 的
-          contextvar 隔离），互不共享存储。
-        - 不启动工作循环（没有 Agent 时没有 Task）、不打开端口。
-
-        :param project_root: 项目根目录（可选）。``None`` → 读
-            ``_current_project_root`` 上下文（``launch`` 路径，未登记抛
-            ``RuntimeError``）；显式给定 → 归一化为绝对 ``Path`` 后固化，
-            不需要 ``@`` 上下文（嵌入路径）。不接受 ``@/`` 前缀——本参数
-            自身即 ``@/`` 的解析基准。构造后不可更改。
-        :param persist_dir: 持久化根目录（可选）。``None`` → 默认
-            ``<cwd>/.flowing``，目录推迟到首个持久化动作才建（零持久化
-            场景不落盘）；显式指定 → 构造时固化并立即建目录。路径支持
-            ``@/`` 前缀规则（经 :meth:`resolve_path`，锚实例
-            ``project_root``）。构造后不可更改。
-        :raises RuntimeError: ``project_root`` 与 ``@`` 上下文两者皆无
-            时抛出。
-
-        .. seealso:: :func:`flowing.runtime.launch`
-        """
+        """构造 Runtime（同步、零持久化 IO）。"""
+        if not isinstance(domain_id, str) or not domain_id.strip():
+            raise ValueError(f"domain_id must be a non-empty string, got {domain_id!r}")
         if project_root is not None:
-            self.project_root = Path(project_root).resolve()   # 显式给定：归一化后固化（@/ 的解析基准）
+            self.project_root = Path(project_root).resolve()
         else:
             root = _current_project_root.get()
             if root is None:
                 raise RuntimeError("Runtime() requires an explicit project_root when no @ context is registered via flowing.launch")
-            self.project_root = root   # 固化 @ 上下文（构造后不改）
+            self.project_root = root
         self.node_id = "runtime-0"
-        self.runtime = self   # ProvideNode 协议成员：链终点的 runtime 自指
-            # （仅注解不赋值不会产生实例属性——isinstance(runtime, ProvideNode)
-            # 需要数据成员真实存在）
-        self._nodes = {self.node_id: self}   # 自注册为 _nodes 首条目——inject 链终点
-            # 可达性的结构保证之一（另一根：根节点 _parent_id 指向本 id）；
-            # shutdown 销毁循环须跳过自身（Runtime 无 destroy()）
+        self.runtime = self
+        self._nodes = {self.node_id: self}
         self._plugins = {}
         self.tool_registry = ToolRegistry(project_root=self.project_root)
-        self.agent_registry = AgentRegistry(project_root=self.project_root)   # 须在 register_builtins 之前初始化（ExploreAgent 注册写本表）
-        # 框架自带工具与标准子智能体注册（物理实现全部在
-        # flowing.builtins）：核心内置 subagent-invoke / finish / pass +
-        # 六个标准文件/shell 工具 + ExploreAgent，随 Runtime 天生在场，
-        # 归属 builtin:: 命名空间（裸名视图的兜底层，可被 default:: 覆盖）；
-        # 对 LLM 的可见性仍由 Agent 级 ``.fya`` ``tools:`` 声明或显式
-        # ``add_tool`` 控制（注册 ≠ 可见，框架不静默附加）
+        self.agent_registry = AgentRegistry(project_root=self.project_root)
         register_builtins(self)
         self._provided = {}
         self._config_overrides = {}
@@ -638,62 +605,422 @@ class Runtime:
         self._resources = {}
         self._agent_pool = {}
         self._states = {}
+        self._state_backends = {}
+        self._agent_display_names = {}
+
+        self._domain_id = domain_id
         if persist_dir is not None:
-            # 构造时固化：显式指定即建目录（@/ 前缀规则经 resolve_path）
             self._persist_dir = self.resolve_path(str(persist_dir))
-            self._persist_dir.mkdir(parents=True, exist_ok=True)
+            self._persist_dir_explicit = True
         else:
-            self._persist_dir = Path.cwd() / ".flowing"   # 默认持久化根：推迟到首个持久化动作才建（零持久化不落盘）
+            self._persist_dir = Path.cwd() / ".flowing"
+            self._persist_dir_explicit = False
+
+        # 注册内置三后端（零持久化 IO，真正初始化推迟到 start()）
+        self._backend_registry = BackendRegistry()
+        self._backend_registry.register(
+            "file",
+            FilePersistenceBackend(
+                self._persist_dir,
+                name="file",
+                create_root_on_start=self._persist_dir_explicit,
+            ),
+        )
+        self._backend_registry.register("memory", MemoryPersistenceBackend(name="memory"))
+        self._backend_registry.register("noop", NoopPersistenceBackend(name="noop"))
+        self._file_backend_explicit = bool(
+            persist_dir is not None or (persistence_backends and "file" in persistence_backends)
+        )
+        if persistence_backends:
+            for bname, backend in persistence_backends.items():
+                self._backend_registry.register(bname, backend, replace=True)
+                bind_root = getattr(backend, "set_project_root", None)
+                if callable(bind_root):
+                    bind_root(self.project_root)
+
+        self._pool_backend_name = pool_backend
+        # 提前校验构造期传入的 pool_backend 能力（fail-fast）
+        pool_obj = self._backend_registry.get(pool_backend)
+        if not pool_obj.supports_pool:
+            raise PersistencePolicyError(
+                f"pool_backend {pool_backend!r} does not support agent pool operations"
+            )
+
+        self._default_agent_config = (
+            default_agent_config
+            if default_agent_config is not None
+            else AgentConfig(
+                persistence=PersistencePolicy(messages="file", state="file"),
+                flush_mode="write_behind",
+            )
+        )
+        self._agent_routes = dict(agent_routes or {})
+        self._runtime_state_routes = {}
+
+        self._lifecycle = "NEW"
+        self._start_task = None
+        self._shutdown_task = None
+        self._started_plugins = []
+        self._agent_locks = {}
+        self._creating_pool_entries: dict[str, AgentPoolEntry] = {}
+        self._state_open_locks: dict[str, asyncio.Lock] = {}
+        self._inflight_ops: int = 0
+        self._inflight_idle: asyncio.Event = asyncio.Event()
+        self._inflight_idle.set()
+
         config_home = Path(os.environ.get(
             "FLOWING_CONFIG_HOME", os.path.expanduser("~/.flowing")))
         self._model_tags_path = Path(os.environ.get(
             "FLOWING_MODEL_TAGS",
-            str(config_home / "model-tags.yaml")))   # 默认启用（模型标签不可不启用）：env 优先、默认 $FLOWING_CONFIG_HOME/model-tags.yaml、set_model_tags 可覆盖
+            str(config_home / "model-tags.yaml")))
         self._models_path = Path(os.environ.get(
             "FLOWING_MODELS_PATH",
-            str(config_home / "models.yaml")))   # 构造期就地换算有效默认路径（Agent._resolve_model_tag 要求非 None）
+            str(config_home / "models.yaml")))
         self._shutdown_event = asyncio.Event()
-        # 扫描 providers.yaml 构建 provider 候选清单（load_provider_candidates；
-        # 懒加载原则：不实例化任何 Provider）。路径解析：FLOWING_PROVIDERS_PATH
-        # 环境变量优先，否则 $FLOWING_CONFIG_HOME/providers.yaml（默认
-        # ~/.flowing/）；set_providers 可在 mount 前编程覆盖
         self._providers_path = Path(os.environ.get(
             "FLOWING_PROVIDERS_PATH",
             str(config_home / "providers.yaml")))
         self.provider_registry = ProviderRegistry(load_provider_candidates(self._providers_path))
-        # 配置优先级链三层浅合并（框架默认 < 项目级 @/config.yaml < 用户级
-        # $FLOWING_CONFIG_HOME/config.yaml）在 __init__ 尾部同步完成，完成后
-        # 置就绪闸；命令行层不进链（由调用方经 set_config 落 _config_overrides
-        # 表达），env 层暂无 key 映射规约（FLOWING_* 均为路径/开关类，由各自
-        # 消费点直读）
         self._config_ready = False
         self._merged_config = self._merge_config_layers()
         self._config_ready = True
-        self.env = MappingProxyType(os.environ)   # os.environ 只读视图（渲染上下文 env 入口）
-        # 框架自登记 core + default 两全局命名空间——core 管框架注册表
-        # （agents/session_dirs/plugins）、default 管 runtime 自身生命周期
-        # 状态 + 小插件键（键前缀隔离）；register_state 创建即 replay（开
-        # 空间即恢复），随后池扫描（构造期只读——不在 cwd 建默认目录，
-        # 零持久化场景不污染工作目录）
-        self.register_state("core")
-        self.register_state("default")
-        self._scan_agent_pool()
+        self.env = MappingProxyType(os.environ)
 
     @property
     def persist_dir(self) -> Path:
-        """持久化根目录（只读）：构造时固化的值，构造后不可更改。
-
-        .. rubric:: 行为要点
-
-        - 与 :attr:`project_root` 同为构造固化字段；目录是否已建取决于
-          构造参数：显式指定即建，缺省（``None``）推迟到首个持久化动作。
-        - 供宿主 / 插件 / 子类读取（如向持久化根写入自己的文件）——
-          ``FileRecordStore`` 不自建上级目录，写入前目录须已存在。
-
-        .. seealso:: :meth:`flowing.runtime.Runtime.create_agent`
-            （``session_dir`` 参数）、:attr:`_persist_dir`
-        """
+        """默认本地文件后端持久化根目录。"""
         return self._persist_dir
+
+    @property
+    def domain_id(self) -> str:
+        """项目/持久化域稳定标识。"""
+        return self._domain_id
+
+    @property
+    def backend_registry(self) -> BackendRegistry:
+        """具名持久化后端注册表。"""
+        return self._backend_registry
+
+    def _require_pre_start(self, op_name: str) -> None:
+        if self._lifecycle != "NEW":
+            raise RuntimeError(
+                f"{op_name}() can only be called before Runtime.start() (current state: {self._lifecycle})"
+            )
+
+    def set_domain_id(self, domain_id: str) -> None:
+        """启动前设置持久化域标识（进入 ``STARTING_CORE`` 后冻结）。"""
+        self._require_pre_start("set_domain_id")
+        if not isinstance(domain_id, str) or not domain_id.strip():
+            raise ValueError(f"domain_id must be a non-empty string, got {domain_id!r}")
+        self._domain_id = domain_id
+
+    def set_persist_dir(self, persist_dir: str | Path) -> None:
+        """启动前设置默认文件后端根目录（进入 ``STARTING_CORE`` 后冻结）。"""
+        self._require_pre_start("set_persist_dir")
+        resolved = self.resolve_path(str(persist_dir))
+        self._persist_dir = resolved
+        self._persist_dir_explicit = True
+        self._file_backend_explicit = True
+        if self._backend_registry.has("file"):
+            fb = self._backend_registry.get("file")
+            if isinstance(fb, FilePersistenceBackend):
+                fb.set_root(resolved, create_on_start=True)
+
+    def register_persistence_backend(
+        self,
+        name: str,
+        backend: PersistenceBackend,
+        *,
+        replace: bool = True,
+    ) -> None:
+        """启动前注册一个具名持久化后端。"""
+        self._require_pre_start("register_persistence_backend")
+        bind_root = getattr(backend, "set_project_root", None)
+        if callable(bind_root):
+            bind_root(self.project_root)
+        if name == "file":
+            self._file_backend_explicit = True
+        self._backend_registry.register(name, backend, replace=replace)
+
+    def get_persistence_backend(self, name: str) -> PersistenceBackend:
+        """按名获取已注册持久化后端；不存在抛 :class:`BackendNotFoundError`。"""
+        return self._backend_registry.get(name)
+
+    def set_pool_backend(self, name: str) -> None:
+        """启动前设置 Agent 池托管后端（必须已注册且 ``supports_pool=True``）。"""
+        self._require_pre_start("set_pool_backend")
+        backend = self._backend_registry.get(name)
+        if not backend.supports_pool:
+            raise PersistencePolicyError(
+                f"pool_backend {name!r} does not support agent pool operations"
+            )
+        self._pool_backend_name = name
+
+    def set_default_agent_config(self, config: AgentConfig) -> None:
+        """设置 Runtime 级默认 Agent 配置（4 级配置继承最底层）。"""
+        self._require_pre_start("set_default_agent_config")
+        self._default_agent_config = config
+
+    def set_agent_route(self, agent_type: str, config: AgentConfig) -> None:
+        """为指定 ``agent_type`` 设置路由级 :class:`AgentConfig`（4 级配置继承第 2 级）。"""
+        self._agent_routes[agent_type] = config
+
+    def set_runtime_state_backend(self, namespace: str, backend: str) -> None:
+        """启动前声明某个 Runtime 全局状态命名空间的持久化后端。"""
+        self._require_pre_start("set_runtime_state_backend")
+        validate_state_name(namespace, reserved=RESERVED_RUNTIME_STATE_NAMES)
+        self._backend_registry.get(backend)
+        self._runtime_state_routes[namespace] = backend
+
+    def _get_pool_backend(self) -> PersistenceBackend:
+        return self._backend_registry.get(self._pool_backend_name)
+
+    def _has_node_or_pool_entry(self, node_id: str) -> bool:
+        return node_id in self._nodes or node_id in self._agent_pool
+
+    async def __aenter__(self) -> "Runtime":
+        await self.start()
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        await self.shutdown()
+
+    @contextlib.asynccontextmanager
+    async def _admit_op(self) -> AsyncIterator[None]:
+        """准入控制：在 CLOSING/CLOSED 阶段同步拒绝新生命周期操作，并在退出前通知 shutdown 排空。"""
+        if self._lifecycle in ("CLOSING", "CLOSED"):
+            raise RuntimeError(
+                f"Runtime is {self._lifecycle.lower()}; cannot perform operation"
+            )
+        self._inflight_ops += 1
+        self._inflight_idle.clear()
+        try:
+            yield
+        finally:
+            self._inflight_ops -= 1
+            if self._inflight_ops <= 0:
+                self._inflight_ops = 0
+                self._inflight_idle.set()
+
+    @contextlib.asynccontextmanager
+    async def _lock_agent(self, agent_id: str) -> AsyncIterator[None]:
+        """进程内 per-``agent_id`` 生命周期互斥锁（支持同 Task 嵌套重入防死锁 + 引用计数清理）。"""
+        token_key = (id(self), agent_id)
+        held = _held_agent_locks.get()
+        if token_key in held:
+            yield
+            return
+        entry = self._agent_locks.get(agent_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._agent_locks[agent_id] = entry
+        entry[1] += 1
+        lock: asyncio.Lock = entry[0]
+        try:
+            async with lock:
+                cv_token = _held_agent_locks.set(held | {token_key})
+                try:
+                    yield
+                finally:
+                    _held_agent_locks.reset(cv_token)
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._agent_locks.get(agent_id) is entry:
+                del self._agent_locks[agent_id]
+
+    async def start(self) -> None:
+        """显式执行两阶段单次共享启动（幂等；启动失败自动逆序回滚）。"""
+        await self._ensure_started(allow_plugin_reentry=False)
+
+    async def _ensure_started(self, *, allow_plugin_reentry: bool = False) -> None:
+        if self._lifecycle in ("CLOSING", "CLOSED"):
+            raise RuntimeError(
+                f"Runtime is {self._lifecycle.lower()}; cannot perform operation"
+            )
+        if self._lifecycle == "RUNNING":
+            return
+        if self._start_task is not None:
+            if asyncio.current_task() is self._start_task:
+                if allow_plugin_reentry and self._lifecycle == "STARTING_PLUGINS":
+                    return
+                raise RuntimeError(
+                    "re-entrant Runtime.start() / mount / create_agent / recover_agent "
+                    "is forbidden during plugin.start()"
+                )
+            await asyncio.shield(self._start_task)
+            if self._lifecycle != "RUNNING":
+                raise RuntimeError(
+                    f"Runtime failed to reach RUNNING state (current: {self._lifecycle})"
+                )
+            return
+
+        self._start_task = asyncio.create_task(self._do_start())
+        try:
+            await self._start_task
+        finally:
+            if self._lifecycle != "RUNNING":
+                self._start_task = None
+
+    async def _do_start(self) -> None:
+        self._lifecycle = "STARTING_CORE"
+        try:
+            # 1. 向未显式指定 domain_id / project_root 的后端传播运行时上下文
+            for _, backend in self._backend_registry.items():
+                bind_root = getattr(backend, "set_project_root", None)
+                if callable(bind_root):
+                    bind_root(self.project_root)
+                setter = getattr(backend, "set_domain_id", None)
+                if callable(setter):
+                    setter(self._domain_id)
+
+            # 2. 校验 pool_backend 能力并启动后端（未显式配置且未被任何路由引用的默认 file 后端跳过预启动）
+            pool_backend = self._backend_registry.get(self._pool_backend_name)
+            if not pool_backend.supports_pool:
+                raise PersistencePolicyError(
+                    f"pool_backend {self._pool_backend_name!r} does not support agent pool operations"
+                )
+            skip_backends: set[str] = set()
+            if not self._file_backend_explicit and not self._is_backend_referenced("file"):
+                skip_backends.add("file")
+            await self._backend_registry.start(skip=frozenset(skip_backends))
+
+            # 3. 经底层私有入口加载核心/默认 Runtime 状态袋（避免自等待）
+            await self._open_runtime_state("core")
+            await self._open_runtime_state("default")
+
+            # 4. 扫描池表并清理前次崩溃遗留的 unfinished creating 条目
+            active_entries, unfinished_creating = await pool_backend.list_agent_pool()
+            self._agent_pool = dict(active_entries)
+            for stale in unfinished_creating:
+                _logger.warning(
+                    "cleaning up unfinished creating pool entry from previous run: %s",
+                    stale.agent_id,
+                )
+                await self._purge_stale_creating_entry(stale)
+                await pool_backend.abort_creating_entry(stale.agent_id)
+
+            # 5. 阶段二：按 install() 顺序异步启动各插件
+            self._lifecycle = "STARTING_PLUGINS"
+            self._started_plugins = []
+            for plugin in list(self._plugins.values()):
+                start_fn = getattr(plugin, "start", None)
+                if callable(start_fn):
+                    await start_fn(self)
+                self._started_plugins.append(plugin)
+
+            self._lifecycle = "RUNNING"
+        except BaseException:
+            # 失败/取消完整逆序回滚：已启动插件 → 已开全局袋 → 已启后端 → 复位状态
+            for plugin in reversed(self._started_plugins):
+                try:
+                    await plugin.shutdown()
+                except Exception:
+                    _logger.exception(
+                        "plugin %s raised during start rollback",
+                        getattr(plugin, "name", "?"),
+                    )
+            self._started_plugins.clear()
+            for view in list(self._states.values()):
+                with contextlib.suppress(Exception):
+                    await view._close()
+            self._states.clear()
+            self._state_backends.clear()
+            self._agent_pool.clear()
+            await self._backend_registry.close()
+            self._lifecycle = "NEW"
+            self._start_task = None
+            raise
+
+    def _is_backend_referenced(self, name: str) -> bool:
+        """判断具名后端是否已被池、默认配置、路由表或 Runtime 状态路由引用。"""
+        if self._pool_backend_name == name:
+            return True
+        if name in self._runtime_state_routes.values():
+            return True
+        for cfg in (self._default_agent_config, *self._agent_routes.values()):
+            pol = cfg.resolved_persistence()
+            if pol is not None and name in (pol.messages, pol.state, pol.resolved_core()):
+                return True
+        return False
+
+    async def _purge_stale_creating_entry(self, entry: AgentPoolEntry) -> None:
+        """启动扫池时仅在校验后端存储身份指纹匹配后清理未发布 creating 条目残留。"""
+        policy = entry.persistence
+        expected_ids = entry.backend_identities
+
+        def _identity_verified(bname: str, backend_obj: PersistenceBackend) -> bool:
+            expected = expected_ids.get(bname)
+            if not expected:
+                return False
+            return backend_obj.storage_identity() == expected
+
+        try:
+            if self._backend_registry.has(policy.messages):
+                mb = self._backend_registry.get(policy.messages)
+                if _identity_verified(policy.messages, mb):
+                    ms = mb.open_message_store(entry.agent_id, location=entry.location)
+                    await ms.purge()
+                else:
+                    _logger.warning(
+                        "skipping stale message purge for %s: backend %r identity mismatch",
+                        entry.agent_id,
+                        policy.messages,
+                    )
+        except Exception:
+            _logger.exception("failed to purge stale message store for %s", entry.agent_id)
+        for ns, bname in (
+            ("core", policy.resolved_core()),
+            ("state", policy.state),
+            *entry.named_states.items(),
+        ):
+            try:
+                if self._backend_registry.has(bname):
+                    kb = self._backend_registry.get(bname)
+                    if _identity_verified(bname, kb):
+                        ks = kb.open_kv_store("agent", entry.agent_id, ns, location=entry.location)
+                        await ks.purge()
+                    else:
+                        _logger.warning(
+                            "skipping stale kv purge for %s/%s: backend %r identity mismatch",
+                            entry.agent_id,
+                            ns,
+                            bname,
+                        )
+            except Exception:
+                _logger.exception("failed to purge stale kv store %s/%s", entry.agent_id, ns)
+
+    async def _open_runtime_state(
+        self,
+        namespace: str,
+        *,
+        backend: str | None = None,
+    ) -> StateView:
+        validate_state_name(namespace, reserved=RESERVED_RUNTIME_STATE_NAMES)
+        ns_lock = self._state_open_locks.setdefault(namespace, asyncio.Lock())
+        async with ns_lock:
+            existing = self._states.get(namespace)
+            if existing is not None:
+                bound = self._state_backends.get(namespace)
+                if backend is not None and bound is not None and backend != bound:
+                    raise PersistencePolicyError(
+                        f"runtime state {namespace!r} is already bound to backend {bound!r}, "
+                        f"cannot rebind to {backend!r}"
+                    )
+                return existing
+            route_default = self._runtime_state_routes.get(namespace, self._pool_backend_name)
+            target_backend_name = backend if backend is not None else route_default
+            backend_obj = self._backend_registry.get(target_backend_name)
+            kv_store = backend_obj.open_kv_store("runtime", "runtime", namespace)
+            view = StateView(kv_store)
+            try:
+                await view._load()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await view._close()
+                raise
+            self._states[namespace] = view
+            self._state_backends[namespace] = target_backend_name
+            return view
 
     def install(self, *plugins: Plugin) -> None:
         """安装插件（阶段一启用）：按实参顺序执行各插件的 ``install(runtime)``。
@@ -718,10 +1045,9 @@ class Runtime:
 
         .. rubric:: 行为要点
 
-        - 推荐在首个 ``mount()`` / ``create_agent()`` / ``recover_agent()``
-          之前完成全部 ``install()``。框架不校验调用时机——之后 ``install()`` 不报错，
-          但已创建的 Agent 不会获得迟装插件注册的能力（插件注册只在
-          ``install`` 发生）。
+        - 必须在 ``Runtime.start()`` 之前完成全部 ``install()``（包含首次
+          ``mount()`` / ``create_agent()`` / ``recover_agent()`` 触发的隐式启动）；
+          Runtime 进入启动后冻结插件安装表，再调 ``install()`` 抛 ``RuntimeError``。
         - 同名 provide key 重复注册是覆盖更新（由 ``provide`` 的覆盖语义
           承载，后者生效，inject 实时可见）。
         - 每次安装后对当前已装集合做依赖增量校验（成环抛错、缺失警告）；
@@ -732,6 +1058,7 @@ class Runtime:
           一个 Runtime 同时只装一个同名插件）。
 
         :param plugins: 待安装插件实例，按顺序 install。
+        :raises RuntimeError: ``Runtime.start()`` 开始或完成之后再调用时。
         :raises flowing.errors.ConfigNamespaceConflictError: 插件注册了已被
             占用的配置命名空间时（经 ``register_config_namespace`` 抛出）。
         :raises flowing.errors.DependencyError: 安装后已装插件依赖图成环时。
@@ -740,6 +1067,7 @@ class Runtime:
         .. seealso:: :meth:`flowing.runtime.Runtime.mount`、
             :class:`flowing.plugins.Plugin`
         """
+        self._require_pre_start("install")
         for plugin in plugins:   # 按实参顺序执行 install；可分批调用
             if plugin.name in self._plugins:
                 raise ValueError(
@@ -748,10 +1076,6 @@ class Runtime:
             plugin.install(self)
             self._plugins[plugin.name] = plugin
         self._check_dependencies()   # 增量校验已装子图：成环抛 DependencyError；缺失 warnings.warn 不抛
-        # install 中 register_state 已创建即 replay（开空间即恢复，D13）；
-        # 写透落盘需要持久化根目录——有插件即建（原引导 _materialize 的职责；
-        # 无状态插件 install() 也建目录——持久化根，无害）
-        self._persist_dir.mkdir(parents=True, exist_ok=True)
 
     def get_plugin(self, name: str, *, strict: bool = True) -> Any | None:
         """按名查询已安装插件实例；``strict`` 标志兼容“直接用”与“探测”两种写法。
@@ -803,444 +1127,615 @@ class Runtime:
             return self._plugins[name]   # 未安装 → KeyError（直接用写法的快速失败）
         return self._plugins.get(name)   # 未安装 → None（探测写法，须显式 strict=False）
 
+    def _resolve_agent_config(
+        self,
+        agent_type: str,
+        agent_class: type[Agent],
+        caller_config: AgentConfig | None,
+        parent_agent: Any,
+    ) -> tuple[PersistencePolicy, str | Path | None, FlushMode, dict[Any, Any]]:
+        """执行 4 级 AgentConfig 合并与合法性/亲子约束校验。
+
+        合并优先级（低 → 高）：
+        1. ``self._default_agent_config``
+        2. ``self._agent_routes.get(agent_type)``
+        3. ``getattr(agent_class, "default_agent_config", None)``
+        4. ``caller_config``
+
+        其中 ``persistence`` 采用整份 ``PersistencePolicy`` 替换；``provides`` 按键浅合并。
+        """
+        levels: list[AgentConfig | None] = [
+            self._default_agent_config,
+            self._agent_routes.get(agent_type),
+            getattr(agent_class, "default_agent_config", None),
+            caller_config,
+        ]
+        policy: PersistencePolicy = PersistencePolicy()
+        session_dir: str | Path | None = None
+        flush_mode: FlushMode = "write_behind"
+        provides: dict[Any, Any] = {}
+        explicit_policy_set = False
+
+        for cfg in levels:
+            if cfg is None:
+                continue
+            rp = cfg.resolved_persistence()
+            if rp is not None:
+                policy = rp
+                if cfg is caller_config:
+                    explicit_policy_set = True
+            if cfg.session_dir is not None:
+                session_dir = cfg.session_dir
+            if cfg.flush_mode is not None:
+                flush_mode = cfg.flush_mode
+            if cfg.provides:
+                provides.update(cfg.provides)
+
+        # 亲子/祖先 ephemeral 约束（沿亲链上溯穿透中间 Workflow 节点）：
+        # 任意祖先 Agent 为 ephemeral=True 时子默认继承；显式传 ephemeral=False 报错
+        ancestor_ephemeral = False
+        cur_anc = parent_agent
+        visited_anc: set[str] = set()
+        while cur_anc is not None and cur_anc is not self:
+            cid = getattr(cur_anc, "node_id", None)
+            if cid in visited_anc:
+                break
+            if cid is not None:
+                visited_anc.add(cid)
+            anc_policy: PersistencePolicy | None = getattr(
+                cur_anc, "_persistence_policy", None
+            )
+            if anc_policy is not None and anc_policy.ephemeral:
+                ancestor_ephemeral = True
+                break
+            next_pid = getattr(cur_anc, "_parent_id", None)
+            cur_anc = self._nodes.get(next_pid) if next_pid else None
+
+        if ancestor_ephemeral:
+            if explicit_policy_set and not policy.ephemeral:
+                raise PersistencePolicyError(
+                    "cannot create a non-ephemeral child agent under an ephemeral parent/ancestor"
+                )
+            if not policy.ephemeral:
+                msg_b = policy.messages
+                state_b = policy.state
+                core_b = policy.core
+                if self._backend_registry.has(msg_b) and self._backend_registry.get(msg_b).is_persistent:
+                    msg_b = "memory"
+                if self._backend_registry.has(state_b) and self._backend_registry.get(state_b).is_persistent:
+                    state_b = "memory"
+                if core_b is not None and self._backend_registry.has(core_b) and self._backend_registry.get(core_b).is_persistent:
+                    core_b = "memory"
+                policy = PersistencePolicy(
+                    messages=msg_b,
+                    state=state_b,
+                    core=core_b,
+                    ephemeral=True,
+                )
+
+        if flush_mode not in VALID_FLUSH_MODES:
+            raise ValueError(
+                f"invalid flush_mode: {flush_mode!r} (valid: {', '.join(VALID_FLUSH_MODES)})"
+            )
+
+        # 校验所有引用到的后端均已注册，且 ephemeral=True 禁止绑定任何持久后端
+        for role_name, bname in (
+            ("messages", policy.messages),
+            ("state", policy.state),
+            ("core", policy.resolved_core()),
+        ):
+            backend_obj = self._backend_registry.get(bname)
+            if policy.ephemeral and backend_obj.is_persistent:
+                raise PersistencePolicyError(
+                    f"ephemeral=True cannot bind {role_name} to persistent backend {bname!r}"
+                )
+
+        return policy, session_dir, flush_mode, provides
+
+    def _compute_location_and_session_dir(
+        self,
+        policy: PersistencePolicy,
+        session_dir: str | Path | None,
+        node_id: str,
+    ) -> tuple[dict[str, Any], Path | None]:
+        """仅当策略绑定了 ``FilePersistenceBackend`` 时计算 ``location`` 与 ``_session_dir``。"""
+        file_backend: FilePersistenceBackend | None = None
+        for bname in (policy.messages, policy.state, policy.resolved_core()):
+            b = self._backend_registry.get(bname)
+            if isinstance(b, FilePersistenceBackend):
+                file_backend = b
+                break
+        if file_backend is None:
+            return {}, None
+        location = file_backend.format_location(session_dir, node_id)
+        resolved_dir = file_backend.resolve_session_dir(location, node_id)
+        return location, resolved_dir
+
+    def _collect_backend_identities(
+        self,
+        policy: PersistencePolicy,
+        named_states: Mapping[str, str] = (),
+    ) -> dict[str, str]:
+        names = {policy.messages, policy.state, policy.resolved_core()}
+        if isinstance(named_states, Mapping):
+            names.update(named_states.values())
+        return {
+            bname: self._backend_registry.get(bname).storage_identity()
+            for bname in sorted(names)
+        }
+
+    def _validate_live_mount_config(
+        self,
+        live_agent: Any,
+        agent_config: AgentConfig | None,
+    ) -> None:
+        """校验二次 ``mount(agent_id=...)`` 命中已存活实例（含 ephemeral）时的固化字段冲突。"""
+        if agent_config is None:
+            return
+        req_policy = agent_config.resolved_persistence()
+        if req_policy is not None and req_policy != live_agent._persistence_policy:
+            raise PersistencePolicyError(
+                f"mount({live_agent.node_id!r}): persistence policy {req_policy!r} conflicts with "
+                f"existing active agent policy {live_agent._persistence_policy!r}"
+            )
+        if agent_config.session_dir is not None:
+            req_loc, _ = self._compute_location_and_session_dir(
+                live_agent._persistence_policy,
+                agent_config.session_dir,
+                live_agent.node_id,
+            )
+            if req_loc != live_agent._storage_location:
+                raise PersistencePolicyError(
+                    f"mount({live_agent.node_id!r}): session_dir {agent_config.session_dir!r} conflicts "
+                    f"with existing location {live_agent._storage_location!r}"
+                )
+
     async def mount(
         self,
         node: str,
         *,
         agent_id: str | None = None,
+        agent_config: AgentConfig | None = None,
         **kwargs: Any,
     ) -> ProvideNode:
-        """挂载根节点（文件 → 根）：创建或恢复 ``parent_id=None`` 的 Agent 根。
-
-        .. rubric:: 功能介绍
-
-        ``node`` 为 Agent 根引用：``.fya`` **文件**（如 ``"@/root.fya"``）
-        或含 ``agent.fya`` 的**目录**（如 ``"@/agents/coding-agent"``，目录
-        形态与单文件并存，候选探测同 :meth:`create_agent` 路径形态）——
-        mount 仅处理 Agent 根；Workflow 根由
-        :meth:`flowing.plugins.workflow.WorkflowPlugin.launch` 创建（文件内
-        需恰好一个 ``Workflow`` 子类，见 :mod:`flowing.plugins.workflow`）。
-        可多次调用（多根并存，如多项目宿主）；不调用也合法（嵌入大程序，
-        按需 ``create_agent()``）。
-
-        mount / create_agent / recover_agent 三者分工：
-
-        - ``mount(path)``：输入是 Agent 根引用（``.fya`` 文件或含
-          ``agent.fya`` 的目录，负责 引用 → 类 的解析与装配），挂到对象图
-          上 Runtime 之下成为根，其余管线与 ``create_agent`` 完全一致
-          （内部直接委托）。
-        - ``create_agent(agent_type)``：输入是类型名，新建任意节点。
-        - ``recover_agent(id)`` / ``get_agent(id)``：输入是已有 id，
-          恢复 / 现场恢复，不新建。
-
-        幂等挂载（指定 ``agent_id`` 时）：手动 mount 的根是特殊节点，
-        应当指定固定 id——``agent_id`` 已存在于池中则走恢复（委托
-        ``recover_agent``，含休眠记录的现场恢复）而非新建；不存在则新建。
-        第二次启动再 mount 同一文件同一 id，语义是“同一个根回来了”，
-        不是“又创建了一个根”。``agent_id=None`` 则每次新建新根（自动
-        生成 id）——多根并存 / 临时根的形态。根节点的类型只由 ``node``
-        解析决定；``agent_id`` 只是身份指定，不改变类型。
-
-        ``**kwargs`` 透传给节点初始化（进 ``setup(**kwargs)``），与
-        :meth:`create_agent` 的 ``**kwargs`` 同一契约：写入池元数据
-        持久化、是节点身份的一部分、应可 JSON 序列化。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            await runtime.mount("@/root.fya")                      # Agent 根（每次新建，单文件形态）
-            await runtime.mount("@/agents/coding-agent")           # 目录形态（内含 agent.fya）
-            await runtime.mount("@/root.fya",
-                                agent_id="agent-main")             # 固定 id：第二次启动恢复同一根
-            await runtime.mount("@/root.fya", locale="zh")         # 第二个根（不同 id）
-
-        .. rubric:: 行为要点
-
-        - 内部顺序：``agent_id`` 非空且在池中 → 委托 ``recover_agent``；
-          否则 → 创建管线（委托 ``create_agent``）。mount 不承担插件
-          依赖校验（校验在 ``install()`` 时增量执行）。
-        - 返回后：节点已注册进 ``_nodes``、工作循环已启动、队列为空
-          （挂起在 ``await queue.get()``）。返回不代表有活干。
-        - 不接受已构造的实例（实例形态统一走 ``create_agent`` 等价管线，
-          mount 只做文件 → 节点）；不读取消息、不启动网络服务、不等待
-          任何回合结果。
-
-        :param node: Agent 根引用（支持路径前缀规则）：``.fya`` 文件路径，
-            或含 ``agent.fya`` 的目录路径（候选探测 ``AGENT.fya`` >
-            ``agent.fya`` > ``<name>.agent.fya`` > ``<name>.fya``，与
-            :meth:`create_agent` 的路径形态同一候选链）。
-        :param agent_id: 可选，Agent 根的固定 ``node_id``。已存在于池中 →
-            恢复而非新建（幂等挂载）；不存在 → 以该 id 新建；``None`` →
-            每次新建（自动生成 id）。类型由 ``node`` 解析决定，本参数不
-            指定类型。
-        :param kwargs: 节点初始化参数（身份的一部分，见上文）。
-        :return: 创建或恢复的根节点（``Agent``）。
-        :raises FileNotFoundError: 路径不存在时。
-        :raises ValueError: ``node`` 既不是 ``.fya`` 文件、也不是含
-            ``agent.fya`` 的目录时（``.py`` Agent 根经 :meth:`create_agent`；
-            Workflow 根经
-            :meth:`flowing.plugins.workflow.WorkflowPlugin.launch`）。
-
-        .. seealso:: :meth:`flowing.runtime.Runtime.create_agent`、
-            :meth:`flowing.runtime.Runtime.recover_agent`、
-            :meth:`flowing.plugins.workflow.WorkflowPlugin.launch`
-        """
-        resolved = self.resolve_path(node)   # 统一为路径字符串
-        if not resolved.exists():
-            raise FileNotFoundError(f"mount path does not exist: {resolved}")
-        self._ensure_persist_ready()   # 首个 mount 前的持久化就位（persist 目录 + 插件清单 + 兜底引导）
-        if resolved.is_file() and resolved.suffix != ".fya":
-            # mount 仅接受 Agent 根：.fya **文件**，或含 agent.fya 的**目录**
-            # （目录形态与单文件并存，候选探测 AGENT.fya > agent.fya >
-            # <name>.agent.fya > <name>.fya，与 create_agent 的路径形态同
-            # 链——F4）。其余文件形态（.py 等）经 create_agent；Workflow 根
-            # 经 WorkflowPlugin.launch（mount 不再承载 Workflow）
-            raise ValueError(
-                f"mount only accepts .fya agent roots (file or directory): {node} — "
-                ".py agent roots go through create_agent; Workflow roots go through WorkflowPlugin.launch")
-        # Agent 根：与子 Agent 走同一条唯一创建入口，仅 parent_id=None 不同；
-        # 幂等挂载：agent_id 指定且已在池中 -> 恢复而非新建（手动 mount 的
-        # 根是特殊节点，固定 id 使第二次启动“同一个根回来了”）；
-        # 类型仍由 node 解析决定
-        if agent_id is not None and agent_id in self._agent_pool:
-            return await self.recover_agent(agent_id, **kwargs)
-        return await self.create_agent(node, parent_id=None, agent_id=agent_id, **kwargs)
-
-    async def create_agent(self, agent_type: str, *, parent_id: str | None = None,
-                           agent_id: str | None = None,
-                           session_dir: str | Path | None = None,
-                           **kwargs: Any) -> Agent:
-        """创建新 Agent（纯新建路径）：分配新 ``node_id``，走完整创建管线并注册。
-
-        .. rubric:: 功能介绍
-
-        框架核心层方法，唯一真正执行创建的代码路径。``mount()`` /
-        ``Agent.create_subagent()`` / ``Workflow.create_agent()`` 全部委托
-        本方法——委托方只提供“自己的 ``node_id`` 作为 ``parent_id``”。
-        ``agent_type`` 统一为字符串类型名（非类对象；类对象无法持久化）。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            agent = await runtime.create_agent("order-agent", parent_id=None,
-                                               order_id="123")
-
-        .. rubric:: 行为要点
-
-        1. ``get_agent_class(agent_type)`` —— 类型名 → 类（惰性解析；裸名
-           先查注册表，路径形态经 ``resolve_path``）。
-        2. ``__new__`` 并绑定 ``node_id`` （``agent_id`` 指定时即该值，须
-           不在池注册表与活体表中，重复抛 ``ValueError``；缺省
-           ``f"{_id_prefix}-<6 位随机 hex>"``）、``runtime`` 与
-           ``_parent_id`` （``parent_id=None`` 翻译为 Runtime 的
-           ``node_id``——“根”由“亲节点是 Runtime”表达）。冲突检查分两
-           步：① id 撞池注册表 / 活体表——显式 id 报错，自动 id 重生成；
-           ② session 目录已存在——目录是定点（显式 ``session_dir`` 或显式
-           ``agent_id``）时抛 ``FileExistsError`` （可能是已归档的留档
-           （``archive_agent``）或指定错了 ``session_dir`` / ``agent_id``；
-           框架不在此销毁任何内容，由调用方捕获决定——改 id / 先删目录 /
-           运维恢复）；全自动（id 与目录都随生成走）时撞目录不报错，
-           重生成 id 退让（归档留档 / 历史残留容错）。
-        3. ``instance.__init__()`` —— 同步骨架，建立持久化后端与
-           ``_extra``。
-        4. 身份四键整写 ``meta.json``：``agent_type`` / ``parent_agent_id`` /
-           ``created_at`` / ``args``，JSON 整写、非状态。前置条件全部在
-           setup 前已知；``before_create`` 对 kwargs 的改写不落盘——恢复时
-           经 ``before_recover`` 重新表达。
-        5. ``kwargs = await hooks.before_create.dispatch(instance, kwargs)``
-           —— 可改写 kwargs。本钩子仅创建管线触发（recover 不触发），
-           是“只应在创建时做”的逻辑落点；handler 只能来自类上 ``@on``
-           声明（实例 hooks 在 ``__init__`` 注册，插件 / Composable 的
-           挂载通道是 setup 里的 ``use_xxx``，赶不上本钩子）。与
-           ``before_tool_call["subagent-invoke"]`` 的分工：后者只覆盖工具
-           唤起路径，本钩子覆盖全部创建路径。此刻实例骨架已就位：
-           ``_extra`` 可写、hooks 已建、可 ``register_state`` 声明状态键
-           （声明只落 defaults 表，不落盘）；state 写透立即可用。
-        6. ``await instance.setup(**kwargs)``。
-        7. PENDING 检查（固定步骤，非钩子）：``PENDING`` 哨兵未兑现抛
-           :class:`flowing.errors.MissingFieldError` （见
-           ``flowing.parsable.PENDING``）；``@on`` 暂记未结算（目标钩子点
-           在 setup 结束前未被 declare）抛
-           :class:`flowing.errors.UnknownHookPointError`，消息列出未消费
-           的钩子点名与方法名。
-        8. 池注册：全局 ``core`` 名录追加新 ``agent_id`` （写透）+
-           ``_agent_pool[node_id]`` （``agent_type`` / ``parent_agent_id`` /
-           ``created_at`` / ``args``，args 用 ``before_create`` 改写后的
-           最终值）。因此 ``**kwargs`` 应可 JSON 序列化（不可序列化值
-           不被持久化，恢复时缺失）。
-        9. ``_nodes[node_id] = instance`` —— 创建即注册。
-        10. ``await hooks.after_create.dispatch(instance)``。
-        11. 常驻工作循环 Task 启动，返回 instance。
-
-        - 后置条件：Agent 已激活、就绪、工作循环运行；队列为空时挂起
-          等待。
-        - 不加载持久化状态（那是 ``recover_agent`` 管线的
-          ``instance._restore()``）；不接受类对象作为 ``agent_type``；
-          不带 ``resume`` 之类的双语义参数。
-
-        :param agent_type: 字符串类型名（裸名或路径形态，经 ``get_agent_class``
-            惰性解析）。
-        :param parent_id: 亲节点 id（``None`` = 根节点，内部翻译为 Runtime 的
-            ``node_id``，inject 链直连链终点；API 层的 ``None`` 只是默认值，
-            不落进实例字段与池元数据）。
-        :param session_dir: 该 agent 的 session 持久化目录（``tree.jsonl`` /
-            ``state.jsonl`` 所在目录）。``None`` → 默认 ``persist_dir / node_id``；
-            指定为绝对路径原样使用，相对路径以 ``runtime._persist_dir`` 为
-            基准解析。存储形式：``persist_dir`` 内相对、根外绝对（与
-            :meth:`to_project_path` 的表示约定同构）；存入池元数据
-            ``session_dir`` 字段与 ``core`` 名录 ``session_dirs`` 映射，
-            恢复 / 池扫描据此定位。属框架机制字段，不进 args。
-        :param agent_id: 指定该 agent 的 ``node_id`` （可选）。``None`` → 自动生成
-            ``{_id_prefix}-<6 位随机 hex>``（撞池注册表 / 活体表 / 既有
-            session 目录时重生成，唯一性由检查保证而非概率）；指定值须不在
-            池注册表与活体表中
-            （与 :meth:`recover_agent` 的“要求已存在”对称：create 要求
-            不存在），重复 → :class:`ValueError`。不校验格式，可以使用
-            ``agent-`` 前缀（与自动生成的形态保持一致，便于看 id 知类型），
-            建议使用可作目录名的字符（缺省 ``session_dir`` 时即 session
-            目录名）。
-        :param kwargs: 实例化参数，透传 ``before_create`` → ``setup(**kwargs)``，
-            并作为 args 持久化。
-        :return: 创建并注册完毕的 Agent。
-        :raises flowing.errors.AgentTypeNotFoundError: ``agent_type`` 无法
-            解析（注册表与路径均不命中）时。
-        :raises ValueError: ``agent_id`` 指定且已存在于池注册表或活体表时。
-        :raises FileExistsError: 指定 id 不在池 / 活体表但 session 目录已
-            存在时（归档留档态或指定错误）。
-        :raises flowing.errors.MissingFieldError: PENDING 检查失败（延迟定义
-            未兑现）时；哨兵语义见 ``flowing.parsable``。
-        :raises flowing.errors.UnknownHookPointError: ``@on`` 暂记未结算
-            （目标钩子点在 setup 结束前未被 declare）时。
-
-        .. seealso:: :meth:`flowing.runtime.Runtime.recover_agent`、
-            :meth:`flowing.agent.Agent.create_subagent`、
-            :meth:`flowing.agent.Agent.setup`
-        """
-        self._ensure_persist_ready()   # 入口就位：persist 目录 + core 插件清单
-        agent_class = self.get_agent_class(agent_type)   # 类型名 → 类（惰性解析）
-        instance: Agent = agent_class.__new__(agent_class)   # __new__ + 绑定
-        # 第一步：id 冲突——显式 id 撞注册表即报错（与 recover_agent 的
-        # “要求已存在”对称）；自动 id 撞注册表（_agent_pool ∪ _nodes，
-        # 含显式 session_dir 外挂目录的在册节点）则重生成
-        if agent_id is not None:
-            if agent_id in self._agent_pool or agent_id in self._nodes:
+        """挂载根节点（文件 → 根）：创建或恢复 ``parent_id=None`` 的 Agent 根。"""
+        async with self._admit_op():
+            await self._ensure_started()
+            resolved = self.resolve_path(node)
+            if not resolved.exists():
+                raise FileNotFoundError(f"mount path does not exist: {resolved}")
+            if resolved.is_file() and resolved.suffix != ".fya":
                 raise ValueError(
-                    f"agent_id already exists: {agent_id} — duplicate creation is not allowed"
-                    " (create requires the id to be absent; use recover_agent to restore)")
-            node_id = agent_id
-        else:
-            while True:
-                node_id = f"{agent_class._id_prefix}-{_gen_node_suffix()}"
-                if node_id not in self._agent_pool and node_id not in self._nodes:
-                    break
-        # 第二步：session 目录冲突——目录是定点（显式 session_dir 或显式
-        # id）则报错（可能是 archive 留档或指定错了 session_dir / agent_id；
-        # runtime 不销毁任何内容，由调用方决定）；全自动（id 与目录都随
-        # 生成走）则目录撞了说明是归档留档 / 历史残留，重生成 id 退让
-        while True:
-            resolved_session = self._resolve_session_dir(session_dir, node_id)
-            if not resolved_session.exists():
-                break
-            if session_dir is not None or agent_id is not None:
-                raise FileExistsError(
-                    f"session directory already exists: {resolved_session} — possibly an archived "
-                    "record (archive_agent) or a wrong session_dir / agent_id; "
-                    "change the id, delete the directory, or recover via ops")
-            while True:
-                node_id = f"{agent_class._id_prefix}-{_gen_node_suffix()}"
-                if node_id not in self._agent_pool and node_id not in self._nodes:
-                    break
-        instance.node_id = node_id
-        instance.runtime = self
-        # None 翻译为 Runtime 的 node_id：“根”由“亲节点是 Runtime”表达，
-        # _parent_id 字段内不出现 None（inject 链终点可达性的结构保证之一）
-        instance._parent_id = parent_id if parent_id is not None else self.node_id
-        instance._session_dir = resolved_session   # session 目录（Agent.__init__ 的 _open_stores 使用，骨架期即可知）
-        # 管线负责建 session 目录（FileRecordStore 惰性打开句柄时不建上级目录；
-        # 目录存在性检查已过，此处 mkdir 即“创建即注册”的物理侧）
-        resolved_session.mkdir(parents=True, exist_ok=True)
-        instance.__init__()   # 同步骨架
-        # 身份四键整写 meta.json（JSON 整写、非状态、Runtime 属主）。前置
-        # 条件核对：agent_type/parent_agent_id/args 来自调用方、created_at
-        # 现取、session_dir 由管线预绑——全部在 setup 前已知，可行；
-        # before_create 对 kwargs 的改写不落盘（恢复时经 before_recover
-        # 重新表达，两条路径自洽）
+                    f"mount only accepts .fya agent roots (file or directory): {node} — "
+                    ".py agent roots go through create_agent; Workflow roots go through WorkflowPlugin.launch"
+                )
+            if agent_id is not None:
+                async with self._lock_agent(agent_id):
+                    live = self._nodes.get(agent_id)
+                    if live is not None:
+                        self._validate_live_mount_config(live, agent_config)
+                        return live
+                    if agent_id in self._agent_pool:
+                        return await self._recover_agent_locked(
+                            agent_id,
+                            agent_config=agent_config,
+                            **kwargs,
+                        )
+                    return await self._create_agent_locked(
+                        node,
+                        parent_id=None,
+                        agent_id=agent_id,
+                        agent_config=agent_config,
+                        **kwargs,
+                    )
+            return await self.create_agent(
+                node,
+                parent_id=None,
+                agent_id=None,
+                agent_config=agent_config,
+                **kwargs,
+            )
+
+    async def create_agent(
+        self,
+        agent_type: str,
+        *,
+        parent_id: str | None = None,
+        agent_id: str | None = None,
+        agent_config: AgentConfig | None = None,
+        **kwargs: Any,
+    ) -> Agent:
+        """创建新 Agent（纯新建路径）：统一经 ``agent_config`` 传入框架配置，与 ``setup(**kwargs)`` 隔离。"""
+        async with self._admit_op():
+            await self._ensure_started()
+            if agent_id is not None:
+                async with self._lock_agent(agent_id):
+                    return await self._create_agent_locked(
+                        agent_type,
+                        parent_id=parent_id,
+                        agent_id=agent_id,
+                        agent_config=agent_config,
+                        **kwargs,
+                    )
+
+            agent_class = self.get_agent_class(agent_type)
+            for _ in range(128):
+                candidate = f"{agent_class._id_prefix}-{_gen_node_suffix()}"
+                if candidate in self._agent_pool or candidate in self._nodes:
+                    continue
+                async with self._lock_agent(candidate):
+                    if candidate in self._agent_pool or candidate in self._nodes:
+                        continue
+                    try:
+                        return await self._create_agent_locked(
+                            agent_type,
+                            parent_id=parent_id,
+                            agent_id=candidate,
+                            agent_config=agent_config,
+                            _explicit_id=False,
+                            **kwargs,
+                        )
+                    except _AutoIdCollision:
+                        continue
+            raise RuntimeError(f"failed to allocate unique agent_id for {agent_type!r} after 128 attempts")
+
+    async def _create_agent_locked(
+        self,
+        agent_type: str,
+        *,
+        parent_id: str | None,
+        agent_id: str,
+        agent_config: AgentConfig | None,
+        _explicit_id: bool = True,
+        **kwargs: Any,
+    ) -> Agent:
+        """已持 ``_lock_agent(agent_id)`` 后的创建主流程（单步原子发布 + 所有权证明回滚）。"""
+        agent_class = self.get_agent_class(agent_type)
+        resolved_parent_id = parent_id if parent_id is not None else self.node_id
+        parent_node = self._nodes.get(resolved_parent_id)
+        policy, req_session_dir, flush_mode, provides = self._resolve_agent_config(
+            agent_type, agent_class, agent_config, parent_node
+        )
+
+        if agent_id in self._agent_pool or agent_id in self._nodes:
+            if not _explicit_id:
+                raise _AutoIdCollision()
+            raise ValueError(
+                f"agent_id already exists: {agent_id} — duplicate creation is not allowed "
+                "(create requires the id to be absent; use recover_agent to restore)"
+            )
+
+        location, resolved_session_dir = self._compute_location_and_session_dir(
+            policy, req_session_dir, agent_id
+        )
+
+        if resolved_session_dir is not None and resolved_session_dir.exists():
+            if not _explicit_id and req_session_dir is None:
+                raise _AutoIdCollision()
+            raise FileExistsError(
+                f"session directory already exists: {resolved_session_dir} — possibly an archived "
+                "record (archive_agent) or a wrong session_dir / agent_id"
+            )
+
         created_at = datetime.now(timezone.utc).isoformat()
         try:
-            json.dumps(kwargs)   # args 应可 JSON 序列化；不可序列化值不被持久化（恢复时缺失）
-            persisted_args = kwargs
+            json.dumps(kwargs)
+            persisted_args: dict[str, Any] = dict(kwargs)
         except TypeError:
-            _logger.warning("agent %s: args are not JSON-serializable; persisting meta.json with empty args", node_id)
+            _logger.warning(
+                "agent %s: args are not JSON-serializable; persisting pool entry with empty args",
+                agent_id,
+            )
             persisted_args = {}
-        (resolved_session / "meta.json").write_text(json.dumps({
-            "agent_type": agent_type,
-            "parent_agent_id": instance._parent_id,
-            "created_at": created_at,
-            "args": dict(persisted_args),
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
-        kwargs = await instance.hooks.before_create.dispatch(instance, kwargs)   # 可改写 kwargs
-        await instance.setup(**kwargs)
-        # PENDING 检查（固定步骤，非钩子；见 _check_pending——含 @on 暂记结算）
-        _check_pending(instance, agent_type)
-        # 模型初始解析（agent.py 类属性契约“实例化时由 model_tag 解析填充
-        # 初始值”的管线落点）：setup 已直接赋 self.model（ModelConfig 任意
-        # 模型通道）或改过 model_tag（__setattr__ 已重解析）则跳过；解析
-        # 失败（模型文件缺失 / 标签未定义）即创建失败——fail fast，不留
-        # “创建成功但首次调用才爆雷”的窗口
-        if "model" not in instance.__dict__:
-            instance.model = instance._resolve_model_tag(instance.model_tag)
-        # 池注册——core 名录追加（读-改-写写透；整表替换会丢掉既有名录项）
-        core = self.states["core"]
-        core["agents"] = [*core.get("agents", []), node_id]
-        core["session_dirs"] = {
-            **core.get("session_dirs", {}),
-            node_id: self._store_session_dir(instance._session_dir),
-        }   # 名录平行映射：agent_id → session 目录（根内相对 / 根外绝对；池扫描与恢复据此定位）
-        self._agent_pool[node_id] = {
-            "agent_type": agent_type,
-            "parent_agent_id": instance._parent_id,   # 存翻译后的实际值，recover 直接回绑
-            "created_at": created_at,
-            "session_dir": self._store_session_dir(instance._session_dir),   # 自定义 session 目录（None 时为默认路径的存储形式）
-            "args": dict(kwargs),     # args 是 Agent 身份的一部分；内存条目用 before_create 改写后的最终值（与 meta.json 的原始值对应，恢复时经 before_recover 再改写）
-        }
-        self._nodes[node_id] = instance   # 创建即注册
-        await instance.hooks.after_create.dispatch(instance)
-        instance._loop_task = asyncio.create_task(instance._work_loop())   # 常驻工作循环 Task 启动（具名句柄，destroy 的取消落点）
-        return instance
 
-    async def recover_agent(self, agent_id: str, **override_args: Any) -> Agent:
-        """按已有 ``agent_id`` 恢复 Agent：``node_id = agent_id`` （身份连续、可重现）。
+        backend_identities = self._collect_backend_identities(policy)
+        pool_entry = AgentPoolEntry(
+            agent_id=agent_id,
+            agent_type=agent_type,
+            parent_agent_id=resolved_parent_id,
+            created_at=created_at,
+            args=persisted_args,
+            persistence=policy,
+            status="creating",
+            named_states={},
+            backend_identities=backend_identities,
+            location=location,
+        )
 
-        .. rubric:: 功能介绍
-
-        框架核心层方法。从 agent 池元数据 + 该 agent 自己的 session 目录
-        （``tree.jsonl`` / ``core.jsonl`` / ``state.jsonl`` / ``meta.json``）
-        重建实例。与 ``create_agent`` 共用管线结构，差异仅两处：``node_id``
-        用已有 id；恢复多一步 ``instance._restore()`` （位于
-        ``before_recover`` 之前）。恢复路径经 ``setup(**args)`` 触发
-        ``before_recover`` / ``after_recover`` 钩子对，不再触发
-        ``before_create`` / ``after_create``——两条钩子对完全独立。
-        恢复与创建是两条语义不同的路径，故独立成方法，不合并为带
-        ``resume`` 参数的单函数。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            # main 决定新建 or 恢复（子项目策略，框架不特殊处理 --resume）
-            async def main(resume: str | None = None) -> Runtime:
-                runtime = Runtime()
-                if resume is not None:
-                    agent = await runtime.recover_agent(resume)        # 续接
+        pool_backend = self._get_pool_backend()
+        reserved = False
+        if not policy.ephemeral:
+            res_task = asyncio.create_task(pool_backend.reserve_agent_entry(pool_entry))
+            try:
+                await asyncio.shield(res_task)
+                reserved = True
+            except ValueError:
+                if not _explicit_id:
+                    raise _AutoIdCollision() from None
+                raise
+            except FileExistsError:
+                if not _explicit_id and req_session_dir is None:
+                    raise _AutoIdCollision() from None
+                raise
+            except asyncio.CancelledError:
+                # 若底层 shielded reserve 实际成功，必须立即撤回占坑防永久锁死 ID
+                try:
+                    await asyncio.shield(res_task)
+                except BaseException:
+                    pass
                 else:
-                    await runtime.mount("@/root.fya")                  # 新建
-                return runtime
+                    with contextlib.suppress(Exception):
+                        await pool_backend.abort_creating_entry(agent_id)
+                raise
 
-            # 覆盖：恢复同一个 agent 结构，但用新参数
-            agent = await runtime.recover_agent("agent-xxx", order_id="789")
+        if reserved:
+            self._creating_pool_entries[agent_id] = pool_entry
 
-        .. rubric:: 行为要点
-
-        1. 读池元数据 ``meta = _agent_pool[agent_id]``；不在池中即
-           ``KeyError``。
-        2. ``get_agent_class(meta["agent_type"])``。
-        3. ``args = dict(meta.get("args", {}))``，``override_args`` 覆盖
-           —— 默认透传持久化 args，override 覆盖。
-        4. ``__new__`` → ``node_id = agent_id`` （已有 id，不新生成）、
-           ``runtime``、``_parent_id = meta["parent_agent_id"]`` （meta 存
-           的是翻译后的实际值，直接回绑）、``_session_dir`` （
-           ``meta["session_dir"]`` 回绑；缺省 ``persist_dir / agent_id``，
-           兼容旧数据）。
-        5. 亲代链可达性：亲节点在池但不在 ``_nodes`` → 逐级向上
-           ``recover_agent(parent_id)`` （到 Runtime 止——inject 上溯依赖
-           亲代链完整，亲节点缺位会在子恢复后造成 ``MissingProvideError`` 假
-           故障）；亲节点悬空（既不在 ``_nodes`` 也不在池、且非
-           ``runtime-0``）→ ``warnings.warn`` 孤儿警告，仍继续恢复本节点
-           （运维应跑 ``archive_orphans()`` 清理）。
-        6. ``__init__()`` —— 同步骨架，建立持久化后端与 ``_extra``。
-        7. ``await instance._restore()`` —— 只有 recover 有这一步；重放
-           该 agent session 目录的 ``tree.jsonl`` / ``core.jsonl`` /
-           ``state.jsonl`` （重放是读 / 加载，先于 ``before_recover``——
-           重放后 setup 中写 state 不再被覆盖）。
-        8. ``args = await hooks.before_recover.dispatch(instance, args)``
-           （可改写）→ ``await instance.setup(**args)``。
-        9. PENDING 检查（固定步骤，非钩子）：同 create 管线——``PENDING``
-           哨兵未兑现抛 ``MissingFieldError``；``@on`` 暂记未结算抛
-           ``UnknownHookPointError``。
-        10. ``_nodes`` 注册。
-        11. ``await hooks.after_recover.dispatch(instance)``。
-        12. 常驻工作循环 Task 启动，返回 instance。
-
-        - 恢复后不变量：已持久化消息全部在（可继续对话）；``current_head_id``
-          指向消息树中最后持久化的消息；队列待消费消息在，恢复后作为新
-          逻辑 Turn 处理；进行中的逻辑 Turn 不恢复（未持久化消息丢弃，
-          撕裂末行丢弃）。
-        - 恢复不递归子 agent（子代经“有 key 无 value → 现场恢复”在
-          ``get_agent`` 时惰性重建）；但向上递归亲代链（见管线第 5 步）。
-        - 不做“半截 Turn 精确续跑”；不校验 ``override_args`` 与创建时
-          args 的一致性。
-
-        :param agent_id: 池注册表中已有的 agent id。
-        :param override_args: 覆盖持久化 args 的参数。
-        :return: 恢复并注册完毕的 Agent。
-        :raises KeyError: ``agent_id`` 不在池注册表中时。
-
-        .. seealso:: :meth:`flowing.runtime.Runtime.create_agent`、
-            :meth:`flowing.runtime.Runtime.get_agent`、
-            :meth:`flowing.agent.Agent.setup`、
-            :meth:`flowing.agent.Agent._restore`
-        """
-        self._ensure_persist_ready()   # 入口就位：persist 目录 + core 插件清单
-        meta = self._agent_pool[agent_id]   # 读池元数据；不在池中即 KeyError
-        agent_class = self.get_agent_class(meta["agent_type"])
-        args: dict[str, Any] = dict(meta.get("args", {}))
-        args.update(override_args)   # override 覆盖持久化 args
-        instance: Agent = agent_class.__new__(agent_class)   # node_id 用已有 id（身份连续）
+        instance: Agent = agent_class.__new__(agent_class)
         instance.node_id = agent_id
         instance.runtime = self
-        instance._parent_id = meta["parent_agent_id"]   # meta 存的是翻译后实际值（根条目为 Runtime 的 node_id），直接回绑
-        # 亲代链可达性：亲节点在池但不在 _nodes → 逐级向上 recover_agent(parent_id)
-        # （到 Runtime 止：根条目的亲节点是 runtime-0，在 _nodes 中即终止；inject
-        # 上溯依赖亲代链完整，亲节点缺位会在子恢复后造成 MissingProvideError 假
-        # 故障）；亲节点悬空（既不在 _nodes 也不在池、且非 runtime-0）→
-        # warnings.warn 孤儿警告，仍继续恢复本节点（不抛错，保持可用性；
-        # 运维应跑 archive_orphans() 清理）
-        recover_parent = instance._parent_id
-        if recover_parent != self.node_id and recover_parent not in self._nodes:
-            if recover_parent in self._agent_pool:
-                await self.recover_agent(recover_parent)
+        instance._parent_id = resolved_parent_id
+        instance._agent_type = agent_type
+        instance._persistence_policy = policy
+        instance._flush_mode = flush_mode
+        instance._storage_location = dict(location)
+        instance._session_dir = resolved_session_dir
+        instance._bound_named_states = {}
+
+        initialized_tree = False
+        setup_started = False
+        published = False
+        init_task: asyncio.Task[None] | None = None
+        pub_task: asyncio.Task[None] | None = None
+        try:
+            instance.__init__()
+            init_task = asyncio.create_task(instance._tree_store.initialize())
+            await asyncio.shield(init_task)
+            initialized_tree = True
+            setup_started = True
+            for k, v in provides.items():
+                instance.provide(k, v)
+            kwargs = await instance.hooks.before_create.dispatch(instance, kwargs)
+            await instance.setup(**kwargs)
+            _check_pending(instance, agent_type)
+            if "model" not in instance.__dict__:
+                instance.model = instance._resolve_model_tag(instance.model_tag)
+
+            # 发布前再检 Runtime 未停机，且若创建时指定了活体亲代节点则亲代节点仍存活
+            if self._lifecycle in ("CLOSING", "CLOSED"):
+                raise RuntimeError(
+                    f"Runtime entered {self._lifecycle} before agent {agent_id!r} could publish"
+                )
+            if parent_node is not None and self._nodes.get(resolved_parent_id) is not parent_node:
+                raise RuntimeError(
+                    f"parent node {resolved_parent_id!r} is no longer active; aborting create of {agent_id!r}"
+                )
+
+            # 初始写入屏障：确保 setup() 内的初始状态/消息落盘后再单步发布为 active
+            await instance._flush_all_stores()
+
+            if not policy.ephemeral:
+                try:
+                    json.dumps(kwargs)
+                    final_args: dict[str, Any] = dict(kwargs)
+                except TypeError:
+                    final_args = persisted_args
+                final_named = dict(instance._state_bag_backends)
+                final_identities = self._collect_backend_identities(policy, final_named)
+                final_location = dict(instance._storage_location)
+                published_entry = AgentPoolEntry(
+                    agent_id=agent_id,
+                    agent_type=agent_type,
+                    parent_agent_id=resolved_parent_id,
+                    created_at=created_at,
+                    args=final_args,
+                    persistence=policy,
+                    status="active",
+                    named_states=final_named,
+                    backend_identities=final_identities,
+                    location=final_location,
+                )
+                # 单步原子发布完整终态条目（无 publish/update 中间窗口；防取消半提交）
+                pub_task = asyncio.create_task(
+                    pool_backend.publish_agent_entry(agent_id, published_entry)
+                )
+                await asyncio.shield(pub_task)
+                published = True
+                self._creating_pool_entries.pop(agent_id, None)
+                self._agent_pool[agent_id] = published_entry
+
+            self._nodes[agent_id] = instance
+            await instance.hooks.after_create.dispatch(instance)
+            instance._loop_task = asyncio.create_task(instance._work_loop())
+            return instance
+        except BaseException:
+            # 若在 initialize() 或 publish_agent_entry() 期间被取消，先等底层原子操作落定
+            # 以获知真实提交状态，避免误删已发布的 active 数据或遗留孤立 tree 根
+            if init_task is not None and not initialized_tree:
+                try:
+                    await asyncio.shield(init_task)
+                except BaseException:
+                    pass
+                else:
+                    initialized_tree = True
+            if pub_task is not None and not published:
+                try:
+                    await asyncio.shield(pub_task)
+                except BaseException:
+                    pass
+                else:
+                    published = True
+
+            self._creating_pool_entries.pop(agent_id, None)
+            self._nodes.pop(agent_id, None)
+            self._agent_pool.pop(agent_id, None)
+            loop_task = instance.__dict__.get("_loop_task")
+            if loop_task is not None and not loop_task.done():
+                loop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop_task
+            await instance._close_all_stores_best_effort()
+            if published:
+                # 已发布的条目在取消或 after_create 失败时转为 archived 墓碑（不删盘、不留悬空 active）
+                with contextlib.suppress(Exception):
+                    await pool_backend.archive_agent_entry(agent_id)
             else:
-                warnings.warn(
-                    f"recover_agent: parent node {recover_parent} of {agent_id} is dangling"
-                    " (not in _nodes nor in the pool) — continuing to restore this node as an orphan; inject "
-                    "lookup will end with MissingProvideError at the break; clean up via "
-                    "archive_orphans()")
-        instance._session_dir = self._load_session_dir(meta.get("session_dir"), agent_id)   # 自定义 session 目录回绑（缺省 persist_dir/agent_id，兼容旧数据）
-        if not instance._session_dir.exists():
-            # 名录在案但目录缺失：可诊断告警 + 按空 session 容忍（与
-            # Agent._restore 的“按空 session 处理并报出可诊断错误”同裁）；
-            # mkdir 使 _restore 的压缩 sync 有落点（FileRecordStore 不建上级目录）
-            warnings.warn(
-                f"recover_agent: session directory of {agent_id} is missing"
-                f" ({instance._session_dir}) — restoring with an empty session")
-            instance._session_dir.mkdir(parents=True, exist_ok=True)
-        instance.__init__()   # 同步骨架
-        # _restore 前移到 setup 前：双袋重放先做完，setup 中写 state 不再被
-        # 重放覆盖、读 state 可见持久值
-        await instance._restore()   # 仅 recover 有；重放 tree.jsonl / core.jsonl / state.jsonl（后端已在 __init__ 建立）
-        args = await instance.hooks.before_recover.dispatch(instance, args)   # 可改写 args
-        await instance.setup(**args)   # 触发 before/after_recover 钩子对（不触发 before/after_create）
-        # PENDING 检查（同 create 管线——见 _check_pending，含 @on 暂记结算）
-        _check_pending(instance, meta["agent_type"])
-        # 模型初始解析（同 create 管线落点；setup 已直接赋 self.model 则跳过）
-        if "model" not in instance.__dict__:
-            instance.model = instance._resolve_model_tag(instance.model_tag)
-        self._nodes[agent_id] = instance   # 创建即注册
-        await instance.hooks.after_recover.dispatch(instance)
-        instance._loop_task = asyncio.create_task(instance._work_loop())   # 常驻工作循环 Task 启动（具名句柄，destroy 的取消落点）
-        return instance
+                # 仅清理已证明归属本次创建的存储，绝不误删胜出者的既有文件
+                await instance._purge_all_stores_best_effort(
+                    tree_initialized=initialized_tree,
+                    kv_created=setup_started,
+                )
+                if reserved:
+                    with contextlib.suppress(Exception):
+                        await pool_backend.abort_creating_entry(agent_id)
+            raise
+
+    async def recover_agent(
+        self,
+        agent_id: str,
+        *,
+        agent_config: AgentConfig | None = None,
+        **override_args: Any,
+    ) -> Agent:
+        """按已有 ``agent_id`` 恢复 Agent（严格亲→子锁序、固化字段与存储指纹校验）。"""
+        async with self._admit_op():
+            await self._ensure_started()
+            entry = self._agent_pool.get(agent_id)
+            if entry is None:
+                raise KeyError(agent_id)
+
+            parent_id = entry.parent_agent_id
+            if parent_id != self.node_id and parent_id not in self._nodes:
+                if parent_id in self._agent_pool:
+                    await self.recover_agent(parent_id)
+                else:
+                    warnings.warn(
+                        f"recover_agent: parent node {parent_id} of {agent_id} is dangling "
+                        "(not in _nodes nor in the pool) — continuing to restore this node as an orphan; "
+                        "inject lookup will end with MissingProvideError at the break; clean up via "
+                        "archive_orphans()"
+                    )
+
+            async with self._lock_agent(agent_id):
+                return await self._recover_agent_locked(
+                agent_id,
+                agent_config=agent_config,
+                **override_args,
+            )
+
+    async def _recover_agent_locked(
+        self,
+        agent_id: str,
+        *,
+        agent_config: AgentConfig | None = None,
+        **override_args: Any,
+    ) -> Agent:
+        """已持 ``_lock_agent(agent_id)`` 后的恢复主流程。"""
+        # Double-check：并发恢复已被先到者完成时直接返回活实例（先校固化字段）
+        existing_live = self._nodes.get(agent_id)
+        if existing_live is not None:
+            self._validate_live_mount_config(existing_live, agent_config)
+            return existing_live  # type: ignore[return-value]
+
+        entry = self._agent_pool.get(agent_id)
+        if entry is None:
+            raise KeyError(agent_id)
+
+        # 1. 校验显式传入 agent_config 的固化字段与池记录一致性
+        if agent_config is not None:
+            req_policy = agent_config.resolved_persistence()
+            if req_policy is not None and req_policy != entry.persistence:
+                raise PersistencePolicyError(
+                    f"recover_agent({agent_id!r}): explicit persistence policy {req_policy!r} "
+                    f"conflicts with pooled policy {entry.persistence!r}"
+                )
+            if agent_config.session_dir is not None:
+                req_loc, _ = self._compute_location_and_session_dir(
+                    entry.persistence, agent_config.session_dir, agent_id
+                )
+                if req_loc != entry.location:
+                    raise PersistencePolicyError(
+                        f"recover_agent({agent_id!r}): explicit session_dir {agent_config.session_dir!r} "
+                        f"conflicts with pooled location {entry.location!r}"
+                    )
+
+        # 2. 校验后端身份指纹（防同名别名换库静默读空）
+        for bname, expected_identity in entry.backend_identities.items():
+            backend_obj = self._backend_registry.get(bname)
+            actual_identity = backend_obj.storage_identity()
+            if actual_identity != expected_identity:
+                raise PersistencePolicyError(
+                    f"recover_agent({agent_id!r}): backend {bname!r} storage identity changed "
+                    f"(expected {expected_identity!r}, got {actual_identity!r})"
+                )
+
+        agent_class = self.get_agent_class(entry.agent_type)
+        parent_node = self._nodes.get(entry.parent_agent_id)
+        # 仅合并运行期字段（flush_mode / provides）
+        _, _, flush_mode, provides = self._resolve_agent_config(
+            entry.agent_type,
+            agent_class,
+            AgentConfig(
+                flush_mode=agent_config.flush_mode if agent_config else None,
+                provides=agent_config.provides if agent_config else {},
+            ),
+            parent_node,
+        )
+
+        # 回绑 file session_dir（若有）
+        resolved_session_dir: Path | None = None
+        for bname in (
+            entry.persistence.messages,
+            entry.persistence.state,
+            entry.persistence.resolved_core(),
+            *entry.named_states.values(),
+        ):
+            b = self._backend_registry.get(bname)
+            if isinstance(b, FilePersistenceBackend):
+                resolved_session_dir = b.resolve_session_dir(entry.location, agent_id)
+                break
+
+        args: dict[str, Any] = dict(entry.args)
+        args.update(override_args)
+
+        instance: Agent = agent_class.__new__(agent_class)
+        instance.node_id = agent_id
+        instance.runtime = self
+        instance._parent_id = entry.parent_agent_id
+        instance._agent_type = entry.agent_type
+        instance._persistence_policy = entry.persistence
+        instance._flush_mode = flush_mode
+        instance._storage_location = dict(entry.location)
+        instance._session_dir = resolved_session_dir
+        instance._bound_named_states = dict(entry.named_states)
+
+        try:
+            instance.__init__()
+            for k, v in provides.items():
+                instance.provide(k, v)
+            await instance._restore()
+            args = await instance.hooks.before_recover.dispatch(instance, args)
+            await instance.setup(**args)
+            _check_pending(instance, entry.agent_type)
+            if "model" not in instance.__dict__:
+                instance.model = instance._resolve_model_tag(instance.model_tag)
+            if self._lifecycle in ("CLOSING", "CLOSED"):
+                raise RuntimeError(
+                    f"Runtime entered {self._lifecycle} before agent {agent_id!r} could recover"
+                )
+            self._nodes[agent_id] = instance
+            await instance.hooks.after_recover.dispatch(instance)
+            instance._loop_task = asyncio.create_task(instance._work_loop())
+            return instance
+        except BaseException:
+            self._nodes.pop(agent_id, None)
+            loop_task = instance.__dict__.get("_loop_task")
+            if loop_task is not None and not loop_task.done():
+                loop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop_task
+            await instance._close_all_stores_best_effort()
+            raise
 
     def get_node(self, node_id: str, *, strict: bool = True) -> ProvideNode | None:
         """按 ID 从 ``_nodes`` 取节点（共享 ID 空间单点查表）。
@@ -1322,112 +1817,134 @@ class Runtime:
         .. seealso:: :meth:`flowing.runtime.Runtime.recover_agent`、
             :meth:`flowing.agent.Agent.destroy`
         """
-        if agent_id in self._nodes:
-            return self._nodes[agent_id]   # 活实例直接返回
-        if agent_id in self._agent_pool:
-            # “有 key 无 value → 现场恢复”：按元数据重建实例并重放 session（在 recover_agent 内）
-            return await self.recover_agent(agent_id)
-        if strict:
-            raise KeyError(agent_id)   # strict=True：直接用写法的快速失败
-        return None   # 默认探测形态：完全不在池中返回 None（不模糊匹配）
+        async with self._admit_op():
+            await self._ensure_started()
+            # 若目标不在活体表但在池中，先于取子锁前经 recover_agent 按亲→子锁序恢复
+            if agent_id not in self._nodes and agent_id in self._agent_pool:
+                return await self.recover_agent(agent_id)
+            async with self._lock_agent(agent_id):
+                live = self._nodes.get(agent_id)
+                if live is not None:
+                    return live
+                if agent_id in self._agent_pool:
+                    return await self.recover_agent(agent_id)
+            if strict:
+                raise KeyError(agent_id)
+            return None
+
+    async def stat_agent(self, agent_id: str) -> AgentStorageSummary:
+        """查询单个 Agent 的轻量存储摘要（唯一摘要来源：``MessageStore.stat()``）。"""
+        await self._ensure_started()
+        live = self._nodes.get(agent_id)
+        if live is not None and hasattr(live, "_tree_store"):
+            return await live._tree_store.stat()  # type: ignore[attr-defined]
+        entry = self._agent_pool.get(agent_id)
+        if entry is None:
+            raise KeyError(agent_id)
+        backend = self._backend_registry.get(entry.persistence.messages)
+        store = backend.open_message_store(agent_id, location=entry.location)
+        try:
+            return await store.stat()
+        finally:
+            await store.close()
+
+    async def _teardown_workflow_child(self, child_id: str, child: Any) -> None:
+        """Workflow.destroy 级联清理子 Agent 的内部通道（允许在 CLOSING 期且复用已持锁）。"""
+        policy = getattr(child, "_persistence_policy", None)
+        if policy is not None and policy.ephemeral:
+            if self._nodes.get(child_id) is child:
+                await child.destroy()
+            return
+        if child_id in self._nodes or child_id in self._agent_pool:
+            await self._archive_agent_internal(child_id, allow_closing=True)
 
     async def archive_agent(self, node_id: str) -> list[str]:
-        """从运行时完全归档一个节点及其整棵子树（递归清除，保留文件）。
+        """从运行时完全归档一个节点及其整棵子树（递归清除，保留文件）。"""
+        async with self._admit_op():
+            await self._ensure_started()
+            return await self._archive_agent_internal(node_id, allow_closing=False)
 
-        .. rubric:: 功能介绍
-
-        框架核心层方法。把 ``node_id`` 及其全部后代从运行时清除：
-        ``_nodes`` （活体表，经 ``destroy()`` 摘除）、``_agent_pool``
-        （池注册表，仅 Agent 有条目）、全局 ``core`` 名录
-        （``states["core"]["agents"]``，写透）。保留文件：各 session
-        目录（``tree.jsonl`` / ``core.jsonl`` / ``state.jsonl`` /
-        ``meta.json``）原样留档——归档不等于删除记录。``node_id`` 可为
-        任意 ``_nodes`` / 池成员（Agent 或 Workflow——二者都注册
-        ``_nodes``、都有 ``_parent_id`` 与 ``destroy()``，本方法不区分
-        类型）。
-
-        与 ``destroy()`` 的区别：``destroy()`` 只丢实例、保留池 key 与
-        名录（“有 key 无 value → 现场恢复”）；``archive_agent`` 把 key
-        与名录一并移除——归档后 ``get_agent`` 返回 ``None`` /
-        ``recover_agent`` 找不到，运行时完全遗忘，文件留档供审计 /
-        手动恢复（外部运维）。
-
-        .. rubric:: 行为要点
-
-        - 流程：双来源收集子树（池 ``parent_agent_id`` 链——覆盖全部
-          Agent 子代，含已 destroy 的池条目；``_nodes`` ``_parent_id``
-          链——覆盖在 ``_nodes`` 但不在池的节点，两来源重叠去重）→ 清理
-          各被归档节点的亲代侧引用（亲代 Agent 的 ``child_ids`` 条目移除并
-          写透）→ 对仍存活的节点 ``await destroy()`` （Agent / Workflow
-          各自实现，Workflow 的 destroy 级联其子 Agent）→ 从
-          ``_agent_pool`` 与 ``core`` 名录移除（写透；不在池的节点
-          pop 幂等）。
-        - 返回：被归档的 ``node_id`` 列表（含自身与全部后代）。
-        - 归档后不变量：节点不在 ``_nodes`` 与 ``_agent_pool``；``core``
-          名录不含这些 id；session 目录与文件保留。
-        - 不删除任何 session 目录 / 文件；不递归恢复；不影响
-          ``shutdown()`` （归档节点不在 ``_nodes``，销毁循环自然跳过）。
-        - 边缘情况：归档根节点（``parent_id == "runtime-0"``）合法；归档
-          后 session 目录保留（名录无 id + 目录存在 = 归档留档态，不报错、
-          不可自动恢复；之后显式 ``create_agent`` 撞该目录会抛
-          ``FileExistsError``）。
-
-        :param node_id: 要归档的节点 id。
-        :return: 被归档的 ``node_id`` 列表（含自身与全部后代）。
-        :raises KeyError: ``node_id`` 在 ``_nodes`` 与 ``_agent_pool`` 中
-            均不命中时（不做模糊匹配）。
-
-        .. seealso:: :meth:`flowing.runtime.Runtime.get_agent`、
-            :meth:`flowing.runtime.Runtime.recover_agent`、
-            :meth:`flowing.runtime.Runtime.archive_orphans`
-        """
+    async def _archive_agent_internal(
+        self,
+        node_id: str,
+        *,
+        allow_closing: bool,
+    ) -> list[str]:
+        if not allow_closing and self._lifecycle in ("CLOSING", "CLOSED"):
+            raise RuntimeError(f"Runtime is {self._lifecycle.lower()}; cannot archive_agent")
         if node_id not in self._nodes and node_id not in self._agent_pool:
-            raise KeyError(node_id)   # 双来源均不命中即抛错（不做模糊匹配）
-        # 1. 双来源递归收集子树：① 池链（parent_agent_id，覆盖全部 Agent 子代
-        #    含已 destroy 的池条目）；② _nodes 链（_parent_id，覆盖在 _nodes
-        #    但不在池的节点）。两来源重叠去重。
-        to_archive: list[str] = []
-        stack = [node_id]
-        while stack:
-            cur = stack.pop()
-            if cur in to_archive:
-                continue
-            to_archive.append(cur)
-            for pid, meta in self._agent_pool.items():
-                if pid not in to_archive and meta.get("parent_agent_id") == cur:
-                    stack.append(pid)
-            for nid, node in self._nodes.items():
-                if nid not in to_archive and getattr(node, "_parent_id", None) == cur:
-                    stack.append(nid)
-        # 2. 清理亲代侧 child_ids（亲节点为活 Agent 时，写透整表）——archive 是显式
-        #    遗忘通道，对“child_ids 只增不改”的受控例外；child_ids 核心键
-        #    在 core 袋（property 透传），读经 parent.child_ids、写经
-        #    _core_state 整表写
-        for aid in to_archive:
-            meta = self._agent_pool.get(aid)
-            parent_id: str | None = (
-                meta.get("parent_agent_id") if meta is not None
-                else getattr(self._nodes.get(aid), "_parent_id", None))
-            parent = self._nodes.get(parent_id) if parent_id else None
-            if parent is not None and parent is not self and hasattr(parent, "child_ids"):
-                # Workflow 等非 Agent 节点无 child_ids property——跳过
-                ids = dict(parent.child_ids)
-                for name, cid in list(ids.items()):
-                    if cid == aid:
-                        del ids[name]
-                parent._core_state["child_ids"] = ids
-        # 3. destroy 仍存活的节点（多态分派：Agent.destroy / Workflow.destroy——
-        #    后者级联归档其子；已归档子跳过，互调幂等）
-        for aid in to_archive:
-            node = self._nodes.get(aid)
-            if node is not None:
-                await node.destroy()
-        # 4. 池注册表 + core 名录移除（写透持久化；不在池的节点 pop 幂等）
-        for aid in to_archive:
-            self._agent_pool.pop(aid, None)
-        archived = set(to_archive)
-        core_agents = list(self.states["core"].get("agents", []))
-        self.states["core"]["agents"] = [a for a in core_agents if a not in archived]
+            raise KeyError(node_id)
+
+        def _collect_subtree(roots: list[str]) -> list[str]:
+            ordered: list[str] = []
+            q = list(roots)
+            while q:
+                cur = q.pop(0)
+                if cur in ordered:
+                    continue
+                ordered.append(cur)
+                for pid, entry in list(self._agent_pool.items()):
+                    if pid not in ordered and entry.parent_agent_id == cur:
+                        q.append(pid)
+                for nid, node in list(self._nodes.items()):
+                    if nid not in ordered and getattr(node, "_parent_id", None) == cur:
+                        q.append(nid)
+            return ordered
+
+        async with contextlib.AsyncExitStack() as stack:
+            locked_ids: list[str] = []
+            locked_set: set[str] = set()
+            # 按亲→子序逐层加锁并重扫，直至收敛为不动点（防止并发新发布子节点逃逸归档）
+            while True:
+                discovered = _collect_subtree([node_id])
+                new_ids = [aid for aid in discovered if aid not in locked_set]
+                if not new_ids:
+                    break
+                for aid in new_ids:
+                    await stack.enter_async_context(self._lock_agent(aid))
+                    locked_ids.append(aid)
+                    locked_set.add(aid)
+
+            to_archive = locked_ids
+            pool_backend = self._get_pool_backend()
+
+            # 1. 清理亲代侧 child_ids（仅针对活 Agent 亲节点）
+            for aid in to_archive:
+                entry = self._agent_pool.get(aid)
+                parent_id: str | None = (
+                    entry.parent_agent_id
+                    if entry is not None
+                    else getattr(self._nodes.get(aid), "_parent_id", None)
+                )
+                parent = self._nodes.get(parent_id) if parent_id else None
+                if parent is not None and parent is not self and hasattr(parent, "_core_state"):
+                    ids = dict(parent._core_state.get("child_ids", {}))
+                    changed = False
+                    for name, cid in list(ids.items()):
+                        if cid == aid:
+                            del ids[name]
+                            changed = True
+                    if changed:
+                        parent._core_state["child_ids"] = ids
+                    eph_ids = getattr(parent, "_ephemeral_child_ids", None)
+                    if eph_ids:
+                        for name, cid in list(eph_ids.items()):
+                            if cid == aid:
+                                del eph_ids[name]
+
+            # 2. 预先移除并归档全部目标池条目（防止 Workflow.destroy 遇到休眠子节点反向重入死锁）
+            for aid in to_archive:
+                if aid in self._agent_pool:
+                    self._agent_pool.pop(aid, None)
+                    await pool_backend.archive_agent_entry(aid)
+                self._agent_display_names.pop(aid, None)
+
+            # 3. 销毁所有存活节点（自底向上；复用 _held_agent_locks 绝不死锁）
+            for aid in reversed(to_archive):
+                node = self._nodes.get(aid)
+                if node is not None:
+                    await node.destroy()
+
         return to_archive
 
     async def archive_orphans(self) -> list[str]:
@@ -1467,15 +1984,17 @@ class Runtime:
         .. seealso:: :meth:`flowing.runtime.Runtime.archive_agent`、
             :meth:`flowing.plugins.workflow.Workflow.destroy`
         """
+        await self._ensure_started()
         orphans = [
-            aid for aid, meta in self._agent_pool.items()
-            if meta.get("parent_agent_id")
-            and meta["parent_agent_id"] not in self._nodes
-            and meta["parent_agent_id"] not in self._agent_pool
+            aid for aid, entry in self._agent_pool.items()
+            if entry.parent_agent_id
+            and entry.parent_agent_id not in self._nodes
+            and entry.parent_agent_id not in self._agent_pool
         ]
         archived: list[str] = []
         for aid in orphans:
-            archived.extend(await self.archive_agent(aid))   # 递归归档含各自子树
+            if aid in self._agent_pool or aid in self._nodes:
+                archived.extend(await self.archive_agent(aid))   # 递归归档含各自子树
         return archived
 
     def provide(self, key: str | InjectionKey[Any], value: Any) -> None:
@@ -1946,18 +2465,18 @@ class Runtime:
         agents: dict[str, AgentInfo] | None = None
         if _want("agents"):
             agents = {}
-            for agent_id, meta in self._agent_pool.items():
-                raw_created = meta.get("created_at") or ""
+            for agent_id, entry in self._agent_pool.items():
+                raw_created = entry.created_at or ""
                 try:
-                    created = (raw_created if isinstance(raw_created, datetime)
-                               else datetime.fromisoformat(str(raw_created)))
+                    created = datetime.fromisoformat(str(raw_created))
                 except ValueError:
-                    created = datetime.fromtimestamp(0, timezone.utc)   # 缺省/旧数据兜底
+                    created = datetime.fromtimestamp(0, timezone.utc)
                 agents[agent_id] = AgentInfo(
-                    agent_type=meta.get("agent_type", ""),
-                    parent_agent_id=meta.get("parent_agent_id", ""),
+                    agent_type=entry.agent_type,
+                    parent_agent_id=entry.parent_agent_id,
                     created_at=created,
-                    loaded=agent_id in self._nodes)
+                    loaded=agent_id in self._nodes,
+                )
         return RuntimeSnapshot(
             nodes=nodes,
             plugins=([p.name for p in self._plugins.values()] if _want("plugins") else None),
@@ -2072,62 +2591,19 @@ class Runtime:
         # provider 实例化，重建不丢任何已实例化条目——安全）
         self.provider_registry = ProviderRegistry(load_provider_candidates(resolved))
 
-    def register_state(self, namespace: str, backend: str = "file") -> StateView:
-        """开启 / 注册一个全局持久化状态命名空间（Runtime / 插件级）。
+    async def register_state(
+        self,
+        namespace: str,
+        *,
+        backend: str | None = None,
+    ) -> StateView:
+        """异步开启 / 注册一个全局持久化状态命名空间（Runtime / 插件级）。
 
-        .. rubric:: 功能介绍
-
-        状态不挂在任何 agent 名下：写在持久化根目录的
-        ``<namespace>.jsonl`` （一空间一文件，``'file'`` 后端细节）。
-        承载 Runtime / 插件的全局状态——框架自登记的 ``core`` 全局命名
-        空间含已注册 agent id 名录与已安装插件清单；``default`` 是
-        Runtime 自身生命周期状态 + 小插件键的默认袋（经 :attr:`state`
-        property 访问）；插件的全局登记类状态（如通信扩展的全局路由表）
-        走自定义命名空间。加载 / 派生时机完全由插件内部管理：核心只提供
-        基础设施——开启、写透、创建即 replay（开空间即恢复，与 Agent 侧
-        :meth:`Agent.register_state` 对称）；何时读出持久值派生运行时结构
-        是插件自己的事（懒重建、显式初始化方法均可），核心不提供
-        ``load`` 恢复回调（Agent 侧的派生重建走 ``after_recover`` 钩子）。
-
-        .. rubric:: 行为要点
-
-        - 幂等：同命名空间重复声明是空操作、返回同一视图。
-        - 创建即 replay：声明时即重放持久值进内存（恢复绑定在命名空间
-          创建——``install()`` 后引导与 ``_ensure_persist_ready`` 兜底重放
-          不再需要）。
-        - ``backend`` 当前仅 ``'file'``；其它值 → ``ValueError``。
-        - 重放产物是裸持久值（JSON 纯数据）；派生运行时结构的重建时机
-          与方式由插件内部管理，异常由插件自行处理。
-
-        :param namespace: 全局命名空间名（建议带插件前缀，如
-            ``"comm.routes"``——框架不参与命名）。
-        :param backend: 后端（当前仅 ``'file'``）。
-        :return: 全局 :class:`flowing.persistence.StateView`。
-
-        .. seealso:: :attr:`states`、:attr:`state`、
-            :meth:`flowing.agent.Agent.register_state`
+        允许在 ``Plugin.start(runtime)`` 内部调用（不触发自等待死锁）；
+        同命名空间重复声明若后端一致幂等返回同一视图，后端冲突抛 :class:`PersistencePolicyError`。
         """
-        if backend != "file":
-            raise ValueError(f"register_state backend only supports 'file': {backend!r}")
-        existing = self._states.get(namespace)
-        if existing is not None:
-            return existing   # 幂等：同 ns → 同视图
-        # 路径基 = _persist_dir（构造固化；开空间即恢复）
-        view = StateView(FileRecordStore(
-            self._persist_dir / f"{namespace}.jsonl", merge_last_line=True))
-        # 创建即 replay（开空间即恢复）
-        persisted = view._persisted
-        for record in list(view._store.replay()):   # replay 是惰性生成器——显式消费
-            op = record.get("op")
-            if op == "set":
-                persisted[record["key"]] = record["value"]
-            elif op == "delete":
-                persisted.pop(record["key"], None)
-            # 未知行形态（meta 已被 replay 吸收）静默跳过
-        if persisted:
-            view._maybe_compact(force=True)   # 压缩时点①的 Runtime 侧落点
-        self._states[namespace] = view
-        return view
+        await self._ensure_started(allow_plugin_reentry=True)
+        return await self._open_runtime_state(namespace, backend=backend)
 
     @property
     def states(self) -> Mapping[str, StateView]:
@@ -2143,7 +2619,12 @@ class Runtime:
     def state(self) -> StateView:
         """Runtime 默认袋：``states["default"]``——与 ``agent.state`` 对称
         （runtime 自身生命周期状态 + 小插件键的落点）。"""
-        return self._states["default"]
+        view = self._states.get("default")
+        if view is None:
+            raise RuntimeError(
+                "Runtime.state is unavailable before Runtime.start() has loaded core states"
+            )
+        return view
 
     # ------------------------------------------------------------------
     # 配置合并与持久化引导（内部 API）
@@ -2191,56 +2672,6 @@ class Runtime:
         ):
             merged.update(self._flatten_config(layer))
         return merged
-
-    def _scan_agent_pool(self) -> None:
-        """agent 池扫描（内部 API）：以全局 ``core`` 名录为池 key 唯一
-        权威来源，逐个开 session 目录重建 ``{agent_id → 元数据}`` 注册表
-        （实例不在扫描阶段创建）。已在池的 id 跳过（幂等）。
-        """
-        core = self._states.get("core")
-        if core is None:
-            return   # core 未注册（理论不可能——__init__ 注册即 replay）——防御
-        agents = list(core.get("agents", []))
-        session_dirs = dict(core.get("session_dirs", {}))
-        for agent_id in agents:
-            if agent_id in self._agent_pool:
-                continue
-            session_dir = self._load_session_dir(session_dirs.get(agent_id), agent_id)
-            self._agent_pool[agent_id] = self._read_pool_meta(session_dir, agent_id)
-
-    def _read_pool_meta(self, session_dir: Path, agent_id: str) -> dict[str, Any]:
-        """从 session 目录的 ``meta.json`` 解析池元数据（扫描专用；内部 API）。
-
-        ``meta.json`` 是身份四键（agent_type / parent_agent_id / created_at
-        / args）的 JSON 整写文件（create 管线写入）。``meta.json`` 缺失即
-        失败（``FileNotFoundError``），不回退读旧 ``state.jsonl``——历史
-        session（无 meta.json）无效。
-        """
-        path = session_dir / "meta.json"
-        if not path.exists():
-            raise FileNotFoundError(
-                f"pool scan: meta.json for registered {agent_id} is missing ({path})"
-                " — identity metadata incompatible (decision 7: the historical session is invalid; no fallback read of the old state.jsonl)")
-        meta = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(meta, dict) or not isinstance(meta.get("args"), dict):
-            raise ValueError(f"pool scan: meta.json of {agent_id} is malformed: {path}")
-        meta["session_dir"] = self._store_session_dir(session_dir)   # 目录在 core 名录平行映射，meta.json 不含
-        return meta
-
-    def _ensure_persist_ready(self) -> None:
-        """首个 mount/create/recover 前的持久化就位（内部 API）。
-
-        建持久化根目录（默认路径推迟到真正的持久化动作才落盘，避免零
-        持久化场景在 cwd 留下空 ``.flowing/``）→ core 名录写入已安装
-        插件清单（此刻 persist 目录已就位，写透安全）→ 池扫描。
-        """
-        self._persist_dir.mkdir(parents=True, exist_ok=True)
-        core = self._states.get("core")
-        if core is not None:
-            plugins = sorted(self._plugins)
-            if core.get("plugins", []) != plugins:
-                core["plugins"] = plugins   # 写透（merge_last_line 防膨胀）
-        self._scan_agent_pool()
 
     def resolve_path(self, path: str, *, source_dir: Path | None = None) -> Path:
         """路径前缀规则的执行器：``@/`` ``./`` ``../`` 绝对路径 → ``Path``。
@@ -2323,78 +2754,82 @@ class Runtime:
         return _paths_to_project_path(absolute, project_root=self.project_root)   # 纯函数委托
 
     async def shutdown(self) -> None:
-        """优雅关闭：递归 destroy → 插件收尾 → 关闭全局状态视图 → 置位退出事件。
-
-        .. rubric:: 功能介绍
-
-        框架核心层方法。语义是“请求关闭”而非“同步等待全进程退出”——
-        发信号后立刻返回，善后流程在本方法内按上述顺序执行完毕。协作式
-        关闭：不用 ``os._exit`` / 强制 kill（除非关闭本身卡死，那是应用层
-        兜底）。信号处理（SIGINT / SIGTERM）→ 本方法 → ``await runtime``
-        处被唤醒 → 进程退出。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            runtime = await flowing.launch(path)
-            await runtime                  # 阻塞至 shutdown
-            # 另一 Task / 信号处理器中：
-            await runtime.shutdown()
-
-        .. rubric:: 行为要点
-
-        - 内部顺序（不变量）：递归 destroy 所有节点（Agent 的工作循环
-          Task 被取消，session 记录保留——各 Agent 的 tree / state 后端在
-          其 ``destroy()`` 内排空关闭；Workflow 节点级联销毁其子 Agent）
-          → 插件收尾（按 ``install()`` 调用顺序逐个 ``await``
-          ``plugin.shutdown()``；单插件异常记日志后继续——尽力收尾路径）
-          → 关闭全部全局状态视图（排空 + 停写；放在插件收尾之后，插件
-          ``shutdown()`` 中仍可写全局状态）→ ``_shutdown_event.set()``。
-        - 不变量：插件收尾与全局状态视图关闭均发生在
-          ``_shutdown_event.set()`` 之前——``await runtime`` 解除阻塞时
-          所有善后已完成。
-        - 重复调用安全：收尾流程已完成过（事件已置位）的直接返回；已置位
-          的事件重复置位无副作用。
-        - 空 Runtime（无 Agent）合法：直接跳到插件收尾。
-        - 不删除任何 session 目录（池 key 到显式删目录才移除）；不等待
-          ``await runtime`` 的 waiter 实际被调度唤醒。
-
-        .. seealso:: :meth:`flowing.runtime.Runtime.__await__`、
-            :meth:`flowing.agent.Agent.destroy`
-        """
-        # 幂等闸：收尾流程已完成过（事件已置位）的重复调用直接返回——
-        # destroy / 插件收尾 / 视图关闭均不重演（重演会对已关闭的
-        # RecordStore 再提交压缩请求而报错）
-        if self._shutdown_event.is_set():
+        """单次共享优雅关闭：同步关闭准入、排空在途操作并按序尽力释放全部资源。"""
+        if self._lifecycle == "CLOSED":
             return
-        for node in list(self._nodes.values()):   # 递归 destroy 所有节点（Agent 的工作循环 Task 被取消，session 记录保留；Workflow 节点级联销毁其子 Agent）
-            if node is self:
-                continue   # Runtime 自注册在 _nodes 中但无 destroy()——销毁循环跳过自身
-            await node.destroy()
-        # 插件收尾：按 install 顺序逐个 await plugin.shutdown()；单插件
-        # 异常记日志后继续（尽力收尾路径）
-        for plugin in self._plugins.values():
-            try:
-                await plugin.shutdown()
-            except Exception:
-                _logger.exception(
-                    "plugin %s raised during shutdown; continuing with remaining shutdown", getattr(plugin, "name", "?"))
-        # 释放已懒创建的 Provider 异步资源（尽力收尾，不阻断后续状态排空）
-        if getattr(self, "provider_registry", None) is not None:
-            try:
-                await self.provider_registry.aclose()
-            except Exception:
-                _logger.exception(
-                    "provider_registry.aclose() raised during shutdown; continuing"
-                )
-        # 关闭全部全局状态视图（drain 排空 + 停写任务——排空屏障点；在插件
-        # 收尾之后，插件 shutdown() 中仍可写全局状态）
-        for view in self._states.values():
-            if view._persisted:
-                view._maybe_compact(force=True)   # 压缩时点②的 Runtime 侧落点（请求随 _close 排空一并执行；空袋跳过——避免为零内容命名空间建出实体文件）
-            await view._close()
-        self._shutdown_event.set()   # 末尾置位；幂等（重复置位无副作用）；空 Runtime 直接跳到此处
+        if self._shutdown_task is None:
+            # 同步置 CLOSING 立即关闭新操作准入，并 shield 共享关闭任务防首个调用方取消打断收尾
+            self._lifecycle = "CLOSING"
+            self._shutdown_task = asyncio.create_task(self._do_shutdown())
+        await asyncio.shield(self._shutdown_task)
+
+    async def _do_shutdown(self) -> None:
+        self._lifecycle = "CLOSING"
+        # 1. 若启动尚在进行中，等待启动收敛或回滚
+        if self._start_task is not None and not self._start_task.done():
+            with contextlib.suppress(BaseException):
+                await self._start_task
+
+        # 2. 等待所有已准入的在途 create/recover/mount/archive 操作自然完成或回滚
+        await self._inflight_idle.wait()
+
+        try:
+            # 3. 递归 destroy 所有存活节点（循环直至除 self 外无残留，覆盖级联注册）
+            while True:
+                remaining = [n for n in list(self._nodes.values()) if n is not self]
+                if not remaining:
+                    break
+                progressed = False
+                for node in remaining:
+                    before = len(self._nodes)
+                    try:
+                        await node.destroy()
+                    except Exception:
+                        _logger.exception(
+                            "node %s raised during shutdown; continuing cleanup",
+                            getattr(node, "node_id", "?"),
+                        )
+                        self._nodes.pop(getattr(node, "node_id", ""), None)
+                    if len(self._nodes) < before:
+                        progressed = True
+                if not progressed:
+                    for node in remaining:
+                        self._nodes.pop(getattr(node, "node_id", ""), None)
+                    break
+
+            # 4. 插件收尾（按 install 顺序逐个 await plugin.shutdown()）
+            for plugin in self._plugins.values():
+                try:
+                    await plugin.shutdown()
+                except Exception:
+                    _logger.exception(
+                        "plugin %s raised during shutdown; continuing with remaining shutdown",
+                        getattr(plugin, "name", "?"),
+                    )
+
+            # 5. 释放已懒创建的 Provider 异步资源
+            if getattr(self, "provider_registry", None) is not None:
+                try:
+                    await self.provider_registry.aclose()
+                except Exception:
+                    _logger.exception(
+                        "provider_registry.aclose() raised during shutdown; continuing"
+                    )
+
+            # 6. 关闭全部全局状态视图
+            for ns, view in list(self._states.items()):
+                try:
+                    await view._close()
+                except Exception:
+                    _logger.exception(
+                        "runtime state %r raised during close; continuing", ns
+                    )
+
+            # 7. 关闭全部持久化后端（连接池 / 域锁）
+            await self._backend_registry.close()
+        finally:
+            self._lifecycle = "CLOSED"
+            self._shutdown_event.set()
 
     def __await__(self) -> Generator[Any, None, None]:
         """使 ``await runtime`` 阻塞至 shutdown（进程存活语义）。
@@ -2479,42 +2914,6 @@ class Runtime:
             :meth:`flowing.tool.ToolRegistry.get` —— 同构的 Tool 解析入口
         """
         return self.agent_registry.get(agent_type, source_dir=source_dir)   # 薄委托：解析本体在 AgentRegistry
-
-    def _resolve_session_dir(self, session_dir: str | Path | None, node_id: str) -> Path:
-        """解析 agent 级 session 目录（内部 API，不属稳定契约）。
-
-        ``None`` → ``persist_dir / node_id`` （默认）；绝对路径原样；
-        相对路径以 ``runtime._persist_dir`` 为基准解析（``persist_dir / p``）。
-        供 ``create_agent`` 管线绑定 ``instance._session_dir``。
-        """
-        if session_dir is None:
-            return self._persist_dir / node_id
-        p = Path(session_dir)
-        return p if p.is_absolute() else self._persist_dir / p
-
-    def _store_session_dir(self, path: Path) -> str:
-        """session 目录的持久化存储形式（内部 API，不属稳定契约）。
-
-        ``persist_dir`` 内 → 相对形式（``os.path.relpath``，可移植——目录迁移
-        后仍有效）；根外 → 绝对路径原样。与 :meth:`to_project_path` 的
-        表示约定同构。
-        """
-        try:
-            rel = os.path.relpath(path, self._persist_dir)
-        except ValueError:   # 跨盘（Windows）无法 relpath
-            return str(path)
-        return rel if rel != "." and not rel.startswith("..") else str(path)
-
-    def _load_session_dir(self, stored: str | None, node_id: str) -> Path:
-        """从存储形式恢复 session 目录（内部 API，不属稳定契约）。
-
-        空 → ``persist_dir / node_id`` （兼容旧数据）；相对 → ``persist_dir / rel``；
-        绝对 → 原样。供 ``recover_agent`` / 池扫描回绑 ``instance._session_dir``。
-        """
-        if not stored:
-            return self._persist_dir / node_id
-        p = Path(stored)
-        return p if p.is_absolute() else self._persist_dir / p
 
     # ------------------------------------------------------------------
     # 内部方法（`_` 前缀）：以下签名承载关键时序，但不属于稳定契约。

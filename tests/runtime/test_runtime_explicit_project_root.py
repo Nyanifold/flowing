@@ -71,12 +71,15 @@ async def test_resolve_path_at_anchors_instance_root(tmp_path):
 
 
 async def test_persist_dir_at_prefix_explicit_mode(tmp_path):
-    """``persist_dir="@/rel"`` 在显式模式下解析到实例根下并建目录。"""
+    """``persist_dir="@/rel"`` 在显式模式下解析到实例根下；构造期零 IO，start() 后建目录。"""
     proj = tmp_path / "proj"
     proj.mkdir()
     runtime = Runtime(project_root=proj, persist_dir="@/sessions")
     assert runtime.persist_dir == proj.resolve() / "sessions"
+    assert not runtime.persist_dir.exists()
+    await runtime.start()
     assert runtime.persist_dir.is_dir()
+    await runtime.shutdown()
 
 
 async def test_str_project_root_normalized(tmp_path):

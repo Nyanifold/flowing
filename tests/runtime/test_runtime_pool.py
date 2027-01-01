@@ -151,11 +151,11 @@ async def test_t118_archive_cleans_parent_child_ids(tmp_path):
     parent = await runtime.create_agent("test-agent")
     child = await parent.create_subagent("test-agent", name="bee")
     assert parent.child_ids["bee"] == child.node_id
-    await parent._core_state._store.drain()
+    await parent._core_state._flush()
     await runtime.archive_agent(child.node_id)
     assert "bee" not in parent.child_ids
     assert parent._core_state["child_ids"] == {}   # 写透整表（core 袋，D1）
-    await parent._core_state._store.drain()
+    await parent._core_state._flush()
     # 落盘验证：core.jsonl 末条 child_ids 记录为空表
     lines = (parent._session_dir / "core.jsonl").read_text(encoding="utf-8").splitlines()
     child_ids_records = [
@@ -192,18 +192,21 @@ async def test_t119_archive_orphans(tmp_path):
 
 
 async def test_bootstrap_materializes_persist_dir_for_plugin_state(tmp_path, monkeypatch):
-    """疑虑①回归：默认 persist 路径 + 插件写全局状态 + 全程无 agent ——
-    构造期只读引导不建目录；install() 引导解锁时建目录；写透不失败、store 不 poison。"""
-    monkeypatch.chdir(tmp_path)   # 默认 persist 路径 = <cwd>/.flowing，隔离到 tmp
+    """默认 persist 路径 + 插件写全局状态 + 全程无 agent ——
+    构造期与 install() 零持久化 IO 不建目录；start() 后插件在 Plugin.start() 注册状态袋，
+    首次写透按需创建持久化根并安全落盘。"""
+    monkeypatch.chdir(tmp_path)
     runtime = make_runtime(tmp_path, persist=False, models=False,
                            register_default_type=False)
     assert runtime._persist_dir == tmp_path / ".flowing"
-    assert not runtime._persist_dir.exists()   # __init__ 只读（注册即 replay 不建目录）
+    assert not runtime._persist_dir.exists()   # __init__ 零持久化 IO
     runtime.install(PluginStub(
-        "plug", on_install=lambda rt: rt.register_state("plug")))
-    assert runtime._persist_dir.exists()   # install() 有插件即建持久化根
-    runtime.states["plug"].k = 1   # 开启即 replay，写透不失败（此前这里会 drain poison）
-    await runtime.states["plug"]._store.drain()
+        "plug", on_start=lambda rt: rt.register_state("plug")))
+    assert not runtime._persist_dir.exists()   # install() 严格同步装配、零持久化 IO
+    await runtime.start()
+    runtime.states["plug"].k = 1
+    await runtime.states["plug"]._flush()
+    assert runtime._persist_dir.exists()
     assert runtime.states["plug"]._store._poisoned is None
     assert '"k"' in (runtime._persist_dir / "plug.jsonl").read_text(encoding="utf-8")
     await runtime.shutdown()
@@ -242,8 +245,8 @@ async def test_t121_shutdown_plugin_order_and_resilience(tmp_path, caplog):
     events: list[str] = []
     holder: dict = {}
 
-    def _install_writer(rt):
-        rt.register_state("p1")
+    async def _start_writer(rt):
+        await rt.register_state("p1")
         holder["rt"] = rt
 
     def _shutdown_writer():
@@ -259,10 +262,11 @@ async def test_t121_shutdown_plugin_order_and_resilience(tmp_path, caplog):
 
     runtime = make_runtime(tmp_path)
     runtime.install(
-        PluginStub("p1", on_install=_install_writer, on_shutdown=_shutdown_writer),
+        PluginStub("p1", on_start=_start_writer, on_shutdown=_shutdown_writer),
         PluginStub("bad", on_shutdown=_shutdown_bad),
         PluginStub("p2", on_shutdown=_shutdown_p2),
     )
+    await runtime.start()
     with caplog.at_level(logging.ERROR, logger="flowing.runtime"):
         await runtime.shutdown()
     assert events == ["p1", "bad", "p2"]   # 按 install 顺序逐个收尾，异常后继续

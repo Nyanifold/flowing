@@ -339,18 +339,47 @@ class TestMessageQueue:
 
 
 class _StubOwner:
-    """MessageChain 的属主 stub：只暴露 _messages / _persist_message /
-    _persist_tree_record（不接真 Agent：L3 换回 Agent 后本组断言即回归基线）。"""
+    """MessageChain 的属主 stub：实现 _messages / _message_seq / _current_head_id / _commit_tree。"""
 
     def __init__(self):
         self._messages: dict[str, Message] = {}
+        self._message_seq: int = 0
+        self._current_head_id: str | None = None
         self.persisted: list[tuple[str, object]] = []
 
-    def _persist_message(self, msg: Message) -> None:
-        self.persisted.append(("message", msg))
+    def _next_message_id(self) -> str:
+        self._message_seq += 1
+        return str(self._message_seq)
 
-    def _persist_tree_record(self, record: dict) -> None:
-        self.persisted.append(("tree", record))
+    def _commit_tree(self, commit: object) -> None:
+        from flowing.persistence import (
+            AppendMessageOp,
+            MoveMessageOp,
+            TombstoneOp,
+            UpdateContentOp,
+        )
+        from flowing.message import _block_to_record
+
+        for op in commit.ops:
+            if isinstance(op, AppendMessageOp):
+                self.persisted.append(("message", op.message))
+            elif isinstance(op, MoveMessageOp):
+                self.persisted.append(
+                    ("tree", {"type": "move", "id": op.msg_id, "parent_id": op.parent_id})
+                )
+            elif isinstance(op, TombstoneOp):
+                self.persisted.append(("tree", {"type": "tombstone", "id": op.msg_id}))
+            elif isinstance(op, UpdateContentOp):
+                self.persisted.append(
+                    (
+                        "tree",
+                        {
+                            "type": "update",
+                            "id": op.msg_id,
+                            "content": [_block_to_record(b) for b in op.content],
+                        },
+                    )
+                )
 
     def tree_records(self) -> list[dict]:
         return [r for kind, r in self.persisted if kind == "tree"]

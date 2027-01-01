@@ -11,6 +11,7 @@
   "flowing.plugins.clipboard",
   "flowing.plugins.comm",
   "flowing.plugins.cron",
+  "flowing.plugins.logging",
   "flowing.plugins.skills",
   "flowing.plugins.workflow",
   "flowing.providers",

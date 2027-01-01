@@ -211,9 +211,11 @@ async def test_t24_agents_listing_lazy_read(project_ok, persist_dir, monkeypatch
     assert await cmd_repl(str(project_ok), persist=str(persist_dir)) == EXIT_OK
     out = capsys.readouterr().out
     assert re.search(r'root\s+"alpha-reply"\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}', out)
-    # 前缀不回写池元数据：池条目只有 create 管线写入的裸名键
-    meta = captured["runtime"]._agent_pool["root"]
-    assert set(meta) <= {"agent_type", "parent_agent_id", "created_at", "session_dir", "args"}
+    # 前缀不回写池元数据：池条目为 AgentPoolEntry，不含 last_reply
+    from flowing.persistence import AgentPoolEntry
+    entry = captured["runtime"]._agent_pool["root"]
+    assert isinstance(entry, AgentPoolEntry)
+    assert "last_reply" not in entry.to_dict()
 
 
 async def test_t25_default_agent(tmp_path):

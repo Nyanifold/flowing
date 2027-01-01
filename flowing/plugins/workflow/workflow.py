@@ -306,51 +306,20 @@ class Workflow(ABC):
         """
         ...
 
-    async def create_agent(self, agent_type: str, **kwargs: Any) -> Agent:
-        """创建子 Agent——Workflow 驱动 Agent 的唯一入口。
-
-        .. rubric:: 功能介绍
-
-        委托 ``runtime.create_agent(agent_type, parent_id=self.node_id, **kwargs)``，
-        走完整创建管线：``__init__`` → ``before_create`` →
-        ``setup`` → PENDING 检查 → 池元数据写盘 → ``_nodes`` 注册 →
-        ``after_create`` → 工作循环启动。创建即入 agent 池；本 workflow
-        把实例记入内部子 Agent 表，供 ``destroy()`` 级联归档。
-
-        .. rubric:: 使用示例
-
-        .. code-block:: python
-
-            reviewer = await self.create_agent("reviewer-agent")
-            r1 = await reviewer.query("审查 auth 模块")
-            r2 = await reviewer.query("审查 payment 模块")   # 同一实例，上下文延续
-
-        .. rubric:: 行为要点
-
-        - 返回的 Agent 已可立即 ``message()`` / ``query()``；其
-          ``inject()`` 上溯链经本 workflow（本 workflow ``provide()`` 的
-          值对它可见）。
-        - 不经 ``SubagentEntry.resolve()``，不触发
-          ``on_subagent_invoke`` / ``on_subagent_returns`` 钩子（创建路径只有
-          ``before_create`` / ``after_create``）；``kwargs`` 不做
-          inject 式填充——原样传给子 Agent 的 ``setup()``。
-        - ``agent_type`` 无法解析 → 创建管线的解析异常上抛；同名类型
-          重复创建产生多个独立实例（无去重——命名复用靠调用方持引用，
-          不靠类型名）。
-
-        :param agent_type: 子 Agent 的类型名（字符串，与
-            ``runtime.create_agent`` 同一契约）。
-        :param kwargs: 传给子 Agent ``setup()`` 的参数。
-        :return: 创建完成的 ``Agent`` 实例。
-
-        .. seealso::
-
-            - :meth:`flowing.runtime.Runtime.create_agent` —— 底层创建
-              路径。
-            - :meth:`flowing.agent.Agent.invoke_subagent` —— Agent 侧的
-              LLM 唤起包装（Workflow 刻意不提供）。
-        """
-        agent = await self.runtime.create_agent(agent_type, parent_id=self.node_id, **kwargs)
+    async def create_agent(
+        self,
+        agent_type: str,
+        *,
+        agent_config: Any = None,
+        **kwargs: Any,
+    ) -> Agent:
+        """创建子 Agent——Workflow 驱动 Agent 的唯一入口。"""
+        agent = await self.runtime.create_agent(
+            agent_type,
+            parent_id=self.node_id,
+            agent_config=agent_config,
+            **kwargs,
+        )
         self._agents[agent.node_id] = agent  # 记入级联销毁表（destroy() 的依据）
         return agent  # 已可立即 message()；inject 上溯链经本 workflow
 
@@ -495,8 +464,8 @@ class Workflow(ABC):
         .. seealso:: :meth:`flowing.agent.Agent.destroy`、
             :meth:`flowing.runtime.Runtime.archive_agent`、:meth:`create_agent`
         """
-        for child_id in list(self._agents):   # 级联归档（Workflow 一次调用即弃：子 Agent 从池/名录移除、文件保留）
-            if child_id in self.runtime._agent_pool or child_id in self.runtime._nodes:
-                await self.runtime.archive_agent(child_id)   # 已归档子跳过（幂等：外层 archive 先销毁本 workflow 时）
+        for child_id, child in list(self._agents.items()):
+            # 经 Runtime 内部收尾通道级联清理（兼容已持锁与 CLOSING 停机期，避免死锁或拒收）
+            await self.runtime._teardown_workflow_child(child_id, child)
         self._agents.clear()
         self.runtime._nodes.pop(self.node_id, None)  # 注销节点；重复调用为空操作（幂等）

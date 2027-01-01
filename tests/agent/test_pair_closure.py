@@ -96,28 +96,33 @@ async def test_in_flight_abort_pairs_with_partial(runtime, provider):
 
 
 async def test_recovery_closure_persisted(runtime, tmp_path):
-    """恢复封闭落盘：恢复后树内成对且 tree.jsonl 含占位行 + move 调整行；
+    """恢复封闭落盘：恢复后树内成对且 tree.jsonl 含占位提交 + move 调整；
     二次恢复不重复合成（幂等）。"""
     session_dir = tmp_path / "sess"
     session_dir.mkdir()
-    (session_dir / "core.jsonl").write_text(
-        '{"type": "meta", "format_version": 1}\n'
-        '{"op": "set", "key": "current_head_id", "value": "2"}\n')
-    def _rec(mid, kind, parent, content):
-        return json.dumps({
+
+    def _msg_rec(mid, kind, parent, content):
+        return {
             "type": "message", "id": mid, "kind": kind, "parent_id": parent,
             "content": content, "tool_call_id": None, "tool_status": None,
             "turn_end": False, "partial": False, "synthetic": False,
             "source": "", "tags": [], "priority": 3,
-            "timestamp": "2026-09-21T00:00:00", "usage": None}, ensure_ascii=False)
+            "timestamp": "2026-09-21T00:00:00", "usage": None,
+        }
 
     rows = [
-        '{"type": "meta", "format_version": 1}',
-        _rec("1", "user", None, [{"type": "text", "text": "读文件"}]),
-        _rec("2", "provider", "1", [
-            {"type": "tool_call", "id": "call-9", "name": "read",
-             "args": {"path": "/tmp/x"}}]),
-        _rec("3", "user", "2", [{"type": "text", "text": "继续"}]),
+        json.dumps({"type": "meta", "container_version": 2, "payload_version": 1, "agent_id": "test"}),
+        json.dumps({
+            "type": "commit", "v": 1,
+            "ops": [
+                {"op": "append", "message": _msg_rec("1", "user", None, [{"type": "text", "text": "读文件"}])},
+                {"op": "append", "message": _msg_rec("2", "provider", "1", [
+                    {"type": "tool_call", "id": "call-9", "name": "read", "args": {"path": "/tmp/x"}}])},
+                {"op": "append", "message": _msg_rec("3", "user", "2", [{"type": "text", "text": "继续"}])},
+            ],
+            "head": "2",
+            "message_seq": 3,
+        }, ensure_ascii=False),
     ]
     (session_dir / "tree.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
@@ -127,10 +132,10 @@ async def test_recovery_closure_persisted(runtime, tmp_path):
     results = _results(agent)
     assert "call-9" in results and results["call-9"].synthetic
     assert agent.current_head_id == results["call-9"].id, "调用是链尾时 head 上移到占位"
-    await agent._tree_store.drain()   # write-behind 排空后再断言落盘行
+    await agent._tree_store.flush()
     lines = (session_dir / "tree.jsonl").read_text(encoding="utf-8").splitlines()
     assert any('"synthetic-call-9"' in ln for ln in lines), "占位行必须落盘"
-    assert any('"type": "move"' in ln for ln in lines), "邻接调整行必须落盘"
+    assert any('"op": "move"' in ln for ln in lines), "邻接调整行必须落盘"
 
     # 二次恢复：answered 命中已落盘占位，不重复合成
     agent2 = await runtime.create_agent(SimpleAgent, session_dir=session_dir)

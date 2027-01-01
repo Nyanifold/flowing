@@ -1240,13 +1240,22 @@ class ProviderRegistry:
         self._instances = {}
 
     async def aclose(self) -> None:
-        """关闭全部已实例化 Provider 的异步资源（如连接池），清空实例缓存。"""
-        instances = list(self._instances.values())
+        """关闭全部已实例化 Provider 的异步资源（如连接池），清空实例缓存。
+
+        逐实例 ``try/except`` 尽力释放全部 Provider，不因首个异常中断其余回收。
+        """
+        items = list(self._instances.items())
         self._instances.clear()
-        for inst in instances:
+        for name, inst in items:
             aclose_fn = getattr(inst, "aclose", None)
             if aclose_fn is not None:
-                await aclose_fn()
+                try:
+                    await aclose_fn()
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception(
+                        "provider %r raised during aclose; continuing cleanup", name
+                    )
 
     def get(self, name: str) -> Provider:
         """取条目实例（首次懒创建并缓存）；未知条目名抛 ``KeyError``。

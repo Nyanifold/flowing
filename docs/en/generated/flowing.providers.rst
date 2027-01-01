@@ -1,4 +1,4 @@
-flowing.providers
+﻿flowing.providers
 =================
 
 .. automodule:: flowing.providers
@@ -28,17 +28,26 @@ flowing.providers
 
    anthropic
    anthropic_messages
+   azure
    bedrock
+   bedrock_converse
+   coding_plans
    deepseek
    deepseek_anthropic
    deepseek_responses
+   gateways
+   github_copilot
+   google_genai
    groq
    kimi_coding
    kimi_coding_anthropic
+   mistral
    moonshot
    moonshot_anthropic
    moonshot_responses
+   openai
    openai_completions
    openai_responses
    openrouter
    provider
+   vendors

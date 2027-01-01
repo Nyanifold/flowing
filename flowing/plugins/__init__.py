@@ -12,7 +12,8 @@
   :mod:`flowing.plugins.peers` （``PeersPlugin`` / ``use_peers``）、
   :mod:`flowing.plugins.cron` （``CronPlugin`` / ``use_cron``）、
   :mod:`flowing.plugins.workflow` （``WorkflowPlugin`` / ``Workflow``）、
-  :mod:`flowing.plugins.clipboard` （``ClipboardPlugin`` / ``use_clipboard``）。
+  :mod:`flowing.plugins.clipboard` （``ClipboardPlugin`` / ``use_clipboard``）、
+  :mod:`flowing.plugins.logging` （``LoggingPlugin`` / ``use_logging``）。
 
 启用遵循双层启用模型。阶段一调用 ``runtime.install(plugin)`` 安装全局能力
 （工具、``provide`` 值、配置命名空间、Agent 类型、Resource、全局状态命名
@@ -24,9 +25,10 @@
 
 .. rubric:: 全局约定（跨符号、影响使用的约定）
 
-- 生命周期：框架对插件实例只回调两个方法——安装时的
-  :meth:`Plugin.install` 与关闭时的 :meth:`Plugin.shutdown`。其余运行期
-  协作走 ``provide`` / ``inject`` 与消息队列，框架不主动调用插件的其它方法。
+- 生命周期：框架对插件实例回调三个方法——安装时的
+  :meth:`Plugin.install`、Runtime 启动阶段的 :meth:`Plugin.start` 与关闭时的
+  :meth:`Plugin.shutdown`。其余运行期协作走 ``provide`` / ``inject`` 与消息
+  队列，框架不主动调用插件的其它方法。
 - 声明式依赖：插件在 ``dependencies`` 中声明依赖的其它插件注册名，
   只声明、不自己检查。每次 ``install()`` 安装后，框架对已装插件集合做
   增量校验：依赖缺失只发 ``warnings.warn`` 警告、不抛错；依赖成环抛
@@ -253,7 +255,27 @@ class Plugin:
         .. seealso:: :meth:`flowing.runtime.Runtime.install`、
             :meth:`flowing.runtime.Runtime.provide`
         """
-        # 空实现：注册通道由实现类按需选用，均为可选、非必经步骤。
+        # 空实现：同步注册通道由实现类按需选用，均为可选、非必经步骤。
+        # 持久化异步初始化（如 await runtime.register_state(...)）请在 start() 中完成。
+
+    async def start(self, runtime: Runtime) -> None:
+        """阶段二启动入口：在 ``Runtime.start()`` 启动全部持久化后端与核心状态之后、
+        进入 ``RUNNING`` 之前按 ``install()`` 顺序异步调用。基类默认 no-op。
+
+        .. rubric:: 行为要点
+
+        - 允许在 ``start()`` 内调用 ``await runtime.register_state(...)``、读取
+          ``runtime.state``、访问已启动的持久化后端连接池或 ``runtime.provide(...)``；
+        - 禁止在 ``start()`` 内调用 ``mount`` / ``create_agent`` / ``recover_agent`` /
+          再次 ``start()``（框架立抛 ``RuntimeError`` 防自等待死锁）；
+        - 若任意插件 ``start()`` 抛错或被取消，框架按逆序调用已启动插件的
+          ``shutdown()`` 并回滚全部后端。
+
+        :param runtime: 当前正在启动的 Runtime 实例。
+
+        .. seealso:: :meth:`install`、:meth:`shutdown`、:meth:`flowing.runtime.Runtime.start`
+        """
+        ...  # 默认 no-op；需要异步持久化初始化的插件覆写
 
     async def shutdown(self) -> None:
         """收尾入口：Runtime 优雅关闭时框架对每个插件调用一次。基类默认

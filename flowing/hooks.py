@@ -335,7 +335,7 @@ watcher 通道（``watch``，与钩子点并列的扩展契约）：
   通道的服务层自行在进程内挂钩后转发。
 - 错误不是事件：内部错误以异常上抛（无 ``on_error`` 兜底钩子），唯一可
   决策的错误钩子是 ``on_provider_error``；观测后台错误的现成通道是
-  :mod:`flowing._unstable.logging` （落盘 logging.jsonl）。
+  :mod:`flowing.plugins.logging` （经 ``LogSink`` 输出观测日志）。
 
 ``by=`` 惯例与整组管理：
 

@@ -44,14 +44,8 @@ async def runtime(tmp_path):
     rt = HarnessRuntime(tmp_path)
     rt.register_agent_type(SimpleAgent, name="test-agent")
     yield rt
-    # 收尾：销毁全部存活 Agent（关 store、停 drain 任务），防跨测试泄漏
-    for node_id, node in list(rt._nodes.items()):
-        if node is rt:
-            continue
-        try:
-            await node.destroy()
-        except Exception:
-            pass
+    # 收尾：销毁全部存活 Agent（关 store、停 drain 任务、释放域锁），防跨测试泄漏
+    await rt.shutdown()
 
 
 @pytest.fixture

@@ -463,8 +463,8 @@ async def cmd_repl(
     found: Agent | None = _default_agent(runtime)
     if found is None:
         pool_roots = [
-            aid for aid, meta in runtime._agent_pool.items()
-            if meta.get("parent_agent_id") == runtime.node_id and aid not in runtime._nodes
+            aid for aid, entry in runtime._agent_pool.items()
+            if entry.parent_agent_id == runtime.node_id and aid not in runtime._nodes
         ]
         if len(pool_roots) == 1:
             # 池恰好一个未激活根：现场恢复并绑定（身份连续，node_id = 已有 agent_id）
@@ -476,8 +476,8 @@ async def cmd_repl(
                 print(f"failed to restore agent: {exc}")
     if found is not None:
         _bind(found)
-    elif any(meta.get("parent_agent_id") == runtime.node_id
-             for meta in runtime._agent_pool.values()):
+    elif any(entry.parent_agent_id == runtime.node_id
+             for entry in runtime._agent_pool.values()):
         # 多根不再报错退出、唯一休眠根恢复失败同样落到此处：进未绑定态并
         # 提示选择路径（记录数不定，措辞保持中性）
         print("root agent records exist: see /agents, select with /use <id>")
@@ -485,7 +485,7 @@ async def cmd_repl(
     # 启动时统一展示池名录。制表符分列、换行分 Agent，按显示宽度填充以
     # 对齐内容长度不同的列；休眠记录也可由 /agent 现场恢复。
     print("Available agents:")
-    agent_lines = _agent_record_lines(
+    agent_lines = await _agent_record_lines(
         runtime, separator="\t", include_header=True)
     for agent_line in agent_lines:
         print(agent_line)

@@ -247,104 +247,41 @@ def _default_agent_type(runtime: Runtime) -> str | None:
     缺省类型、cli 未给 ``-t`` 时的新建兜底共用本判定。
     """
     roots = [
-        meta for meta in runtime._agent_pool.values()
-        if meta.get("parent_agent_id") == runtime.node_id
+        entry for entry in runtime._agent_pool.values()
+        if entry.parent_agent_id == runtime.node_id
     ]
     if not roots:
         return None
-    return max(roots, key=lambda m: m.get("created_at") or "")["agent_type"]
+    return max(roots, key=lambda e: e.created_at or "").agent_type
 
 
-def _last_reply_prefix(session_dir: Path, *, limit: int = 40) -> str:
-    """懒读 session 目录 ``tree.jsonl`` 尾部最后一条 PROVIDER 消息的
-    文本前缀（内部 API，不属稳定契约）。
+async def _list_agent_records(runtime: Runtime) -> list[dict[str, Any]]:
+    """池名录异步观测共享辅助（内部 API，不属稳定契约）。
 
-    repl ``/agents`` 与 serve ``GET /agents`` 名录行的“最后一次回复
-    前缀”数据源；未激活 Agent 没有内存对象，只能读盘，前缀不回写池
-    元数据。解析容错：撕裂末行截断、损坏行跳过、墓碑行移除对应消息；
-    ``tree.jsonl`` 缺失或无存活 PROVIDER 消息时返回空串。前缀折叠为
-    单行，超长截断加省略号。
-    """
-    path = session_dir / "tree.jsonl"
-    if not path.is_file():
-        return ""
-    alive: dict[str, str] = {}   # message id → 折叠前文本（仅 PROVIDER）
-    order: list[str] = []        # PROVIDER 消息行序（尾部 = 最后一条）
-    segments = path.read_bytes().split(b"\n")
-    segments.pop()   # 撕裂末行截断（与 FileRecordStore 同口径）
-    for seg in segments:
-        if not seg:
-            continue
-        try:
-            record = json.loads(seg)
-        except json.JSONDecodeError:
-            continue   # 损坏行跳过（名录提示不阻断）
-        if not isinstance(record, dict):
-            continue
-        rtype = record.get("type")
-        if rtype == "message" and record.get("kind") == MessageKind.PROVIDER.value:
-            try:
-                msg = from_record(record)   # 复用既有解析，不自带第二份序列化逻辑
-            except Exception:
-                continue
-            text = "".join(b.text for b in msg.content if isinstance(b, TextBlock))
-            alive[msg.id] = text
-            order.append(msg.id)
-        elif rtype == "tombstone":
-            rid = record.get("id")
-            alive.pop(rid, None)
-            if rid in order:
-                order.remove(rid)
-    text = ""
-    for mid in reversed(order):
-        if mid in alive:
-            text = alive[mid]
-            break
-    folded = " ".join(text.split())   # 折叠为单行
-    return folded[:limit] + ("…" if len(folded) > limit else "")
-
-
-def _session_mtime(session_dir: Path) -> float | None:
-    """session 目录的最后修改时间：目录内文件 mtime 的最大值（内部
-    API，不属稳定契约）。
-
-    目录不存在或没有文件时回退到目录自身 mtime；均不可得时返回
-    ``None``。
-    """
-    try:
-        mtimes = [f.stat().st_mtime for f in session_dir.iterdir() if f.is_file()]
-    except OSError:
-        return None
-    if mtimes:
-        return max(mtimes)
-    try:
-        return session_dir.stat().st_mtime
-    except OSError:
-        return None
-
-
-def _list_agent_records(runtime: Runtime) -> list[dict[str, Any]]:
-    """池名录懒读共享辅助（内部 API，不属稳定契约）。
-
-    repl ``/agents`` 与 serve ``GET /agents`` 名录输出的同一份实现，
-    避免两处口径漂移。返回池名录全部条目（含未激活的休眠记录），
-    顺序即池插入序；每条记录含 ``agent_id`` / ``agent_type`` /
-    ``parent_agent_id`` / ``created_at`` / ``active`` （是否在活体表
-    中）/ ``last_reply`` （最后一条 PROVIDER 文本前缀，见
-    :func:`_last_reply_prefix`）/ ``mtime`` （session 目录最后修改
-    时间，秒级时间戳，不可得为 ``None``，见 :func:`_session_mtime`）。
-    纯读操作，无副作用；session 目录损坏不影响名录其余条目。
+    repl ``/agents`` 与 serve ``GET /agents`` 名录输出的同一份实现，统一经
+    :meth:`flowing.runtime.Runtime.stat_agent` 路由到对应后端的
+    ``MessageStore.stat()``；先快照池条目并对单条 ``stat()`` 异常做单条降级，
+    避免单条损坏拖垮整张列表。
     """
     records: list[dict[str, Any]] = []
-    for agent_id, meta in runtime._agent_pool.items():
-        session_dir = runtime._load_session_dir(meta.get("session_dir"), agent_id)
+    snapshot_entries = list(runtime._agent_pool.items())
+    for agent_id, entry in snapshot_entries:
+        last_reply = ""
+        mtime: float | None = None
+        try:
+            summary = await runtime.stat_agent(agent_id)
+            last_reply = summary.last_reply
+            mtime = summary.mtime
+        except Exception:
+            last_reply = ""
+            mtime = None
         records.append({
             "agent_id": agent_id,
-            "agent_type": meta.get("agent_type", ""),
-            "parent_agent_id": meta.get("parent_agent_id", ""),
-            "created_at": meta.get("created_at", ""),
+            "agent_type": entry.agent_type,
+            "parent_agent_id": entry.parent_agent_id,
+            "created_at": entry.created_at,
             "active": agent_id in runtime._nodes,
-            "last_reply": _last_reply_prefix(session_dir),
-            "mtime": _session_mtime(session_dir),
+            "last_reply": last_reply,
+            "mtime": mtime,
         })
     return records

@@ -207,7 +207,7 @@ Provide 的值不会自动进入消息历史、模型上下文或持久化状态
 | Runtime 内共享的活服务或重资源 | Resource |
 | Runtime 需要持久化的应用级进度 | Runtime 状态视图 |
 
-Runtime 的默认状态视图为 `runtime.state`，也可以通过 `register_state(namespace)` 使用独立命名空间。状态视图与 Agent 侧共享相同的 JSON 值、幂等登记和写入语义。
+Runtime 的默认状态视图为 `runtime.state`，也可以通过 `await runtime.register_state(namespace, backend=...)` 使用独立命名空间（支持按命名空间路由到不同持久化后端；插件在 `async def start(self, runtime)` 阶段注册）。状态视图支持值语义写透、`get(key, copy=True)` 副本读与 `with state.mutate(key) as val:` 嵌套容器修改。
 
 (runtime-model-settings)=
 ## 为一个 Runtime 选择配置来源

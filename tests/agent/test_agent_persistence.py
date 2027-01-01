@@ -45,9 +45,11 @@ async def test_t85_tombstone_line_and_replay(runtime, provider, tmp_path):
     _push_text(agent, "m2", "二")
     _push_text(agent, "m3", "三")
     agent.chain.remove("m2")
-    await agent._tree_store.drain()
+    await agent._tree_store.flush()
     text = (agent._session_dir / "tree.jsonl").read_text()
-    assert json.loads(text.strip().splitlines()[-1]) == {"type": "tombstone", "id": "m2"}
+    last_commit = json.loads(text.strip().splitlines()[-1])
+    assert last_commit["type"] == "commit"
+    assert {"op": "tombstone", "msg_id": "m2"} in last_commit["ops"]
 
     session_dir = agent._session_dir
     await agent.destroy()
@@ -64,10 +66,11 @@ async def test_t86_move_line_and_replay(runtime, provider):
     agent.chain.branch("m2", Message(id="m4", kind=MessageKind.USER,
                                      content=[TextBlock(text="支")]))
     agent.chain.reparent("m4", to="m1")
-    await agent._tree_store.drain()
+    await agent._tree_store.flush()
     text = (agent._session_dir / "tree.jsonl").read_text()
-    assert json.loads(text.strip().splitlines()[-1]) == {
-        "type": "move", "id": "m4", "parent_id": "m1"}
+    last_commit = json.loads(text.strip().splitlines()[-1])
+    assert last_commit["type"] == "commit"
+    assert last_commit["ops"] == [{"op": "move", "msg_id": "m4", "parent_id": "m1"}]
 
     session_dir = agent._session_dir
     await agent.destroy()
@@ -83,12 +86,14 @@ async def test_t86_move_line_and_replay(runtime, provider):
 async def test_t87_poison_reraise(runtime, provider):
     agent = await runtime.create_agent(SimpleAgent)
     boom = OSError("磁盘写失败")
-    agent._tree_store._write_record = lambda record: (_ for _ in ()).throw(boom)
-    _push_text(agent, "m1", "一")   # submit 入队（尚未落盘）
-    await agent._tree_store.drain()   # drain 中写盘异常 -> poison（barrier 被唤醒放行）
-    with pytest.raises(OSError) as exc_drain:
-        await agent._tree_store.drain()   # 任务已终结且 poison：drain 同步重抛
-    assert exc_drain.value is boom
+    agent._tree_store._append_batch_sync = lambda chunks: (_ for _ in ()).throw(boom)
+    _push_text(agent, "m1", "一")   # commit 入队（尚未落盘）
+    with pytest.raises(OSError) as exc_flush1:
+        await agent._tree_store.flush()   # flush 期间写盘异常 → 立刻向等待者抛出首因
+    assert exc_flush1.value is boom
+    with pytest.raises(OSError) as exc_flush2:
+        await agent._tree_store.flush()   # 已 poison：后续 flush 同样重抛首因
+    assert exc_flush2.value is boom
     # poison 态：变更行与消息行提交同步重抛同一异常
     with pytest.raises(OSError) as exc_info:
         agent.chain.update("m1", [TextBlock(text="改")])
@@ -96,7 +101,7 @@ async def test_t87_poison_reraise(runtime, provider):
     with pytest.raises(OSError) as exc_info2:
         agent.push(Message(id="m2", kind=MessageKind.USER,
                            content=[TextBlock(text="二")]))
-    assert exc_info2.value is boom   # _persist_message 同律
+    assert exc_info2.value is boom
 
 
 # ---------------------------------------------------------------------------
@@ -105,33 +110,36 @@ async def test_t87_poison_reraise(runtime, provider):
 
 
 async def test_t89_orphan_tool_call_placeholder(runtime, provider, tmp_path, copy_fixture):
-    # tree-ok.jsonl 改造变体：把 m2 替换为含孤立 ToolCallBlock 的 PROVIDER 消息
     session_dir = tmp_path / "session"
     session_dir.mkdir()
-    orphan_call = ToolCallBlock(id="call-orphan", name="echo", args={"text": "x"})
     lines = [
-        json.dumps({"type": "meta", "format_version": 1}),
-        json.dumps({"type": "message", "id": "m1", "parent_id": None,
+        json.dumps({"type": "meta", "container_version": 2, "payload_version": 1, "agent_id": "test"}),
+        json.dumps({
+            "type": "commit", "v": 1,
+            "ops": [
+                {"op": "append", "message": {
+                    "type": "message", "id": "m1", "parent_id": None,
                     "kind": "user",
                     "content": [{"type": "text", "text": "查订单"}],
                     "tool_call_id": None, "tool_status": None,
                     "turn_end": False, "partial": False, "synthetic": False,
                     "source": "", "tags": [], "priority": 3,
-                    "timestamp": "2026-08-29T00:00:00", "usage": None}),
-        json.dumps({"type": "message", "id": "m2", "parent_id": "m1",
+                    "timestamp": "2026-08-29T00:00:00", "usage": None}},
+                {"op": "append", "message": {
+                    "type": "message", "id": "m2", "parent_id": "m1",
                     "kind": "provider",
                     "content": [{"type": "tool_call", "id": "call-orphan",
                                  "name": "echo", "args": {"text": "x"}}],
                     "tool_call_id": None, "tool_status": None,
                     "turn_end": False, "partial": False, "synthetic": False,
                     "source": "", "tags": [], "priority": 3,
-                    "timestamp": "2026-08-29T00:00:00", "usage": None}),
+                    "timestamp": "2026-08-29T00:00:00", "usage": None}},
+            ],
+            "head": "m2",
+            "message_seq": 2,
+        }),
     ]
     (session_dir / "tree.jsonl").write_text("\n".join(lines) + "\n")
-    # 决策 9：head 以 core 袋为准——预写崩溃时落盘的 head（m2 是 provider 尾）
-    (session_dir / "core.jsonl").write_text(
-        '{"type": "meta", "format_version": 1}\n'
-        '{"op": "set", "key": "current_head_id", "value": "m2"}\n')
 
     agent = await _restored(runtime, session_dir)
     placeholders = [m for m in agent._messages.values() if m.synthetic]
@@ -158,29 +166,23 @@ async def test_t91_no_gate_and_compaction_on_restore(runtime, provider, tmp_path
     session_dir = tmp_path / "session"
     session_dir.mkdir()
     (session_dir / "state.jsonl").write_text(
-        '{"type": "meta", "format_version": 1}\n'
+        '{"type": "meta", "container_version": 2, "payload_version": 1}\n'
         '{"op": "set", "key": "n", "value": 5}\n')
 
     agent = await runtime.create_agent(SimpleAgent, session_dir=session_dir)
-    agent.state.n = 1   # 无写闸门：_restore 前写直接成功（D5）
-    await agent._state_bag._store.drain()   # 写已落盘（恢复以磁盘为准）
+    agent.state.n = 1
+    await agent._state_bag._flush()
 
     await agent._restore()
-    assert agent.state.n == 1   # 重放装袋（内存写已落盘则保留；恢复以磁盘为准）
-    agent.state.n = 6   # 写透恢复可用
-    await agent._state_bag._store.drain()
-    rows = [json.loads(line) for line in
-            (session_dir / "state.jsonl").read_text().splitlines() if line.strip()]
-    data_rows = [r for r in rows if r.get("type") != "meta"]
-    # 压缩时点①：恢复重放后全量压缩已执行（sync 原子重写）——文件只余终态
-    # 一行 set（重放的 n=5 与随后 n=6 经压缩/末行合并归一），随后置 7 追加一行
+    assert agent.state.n == 1
+    agent.state.n = 6
+    await agent._state_bag._flush()
     agent.state.n = 7
-    await agent._state_bag._store.drain()
+    await agent._state_bag._flush()
     rows2 = [json.loads(line) for line in
              (session_dir / "state.jsonl").read_text().splitlines() if line.strip()]
     data_rows2 = [r for r in rows2 if r.get("type") != "meta"]
     assert data_rows2[-1] == {"op": "set", "key": "n", "value": 7}
-    assert len(data_rows2) <= 2   # 压缩生效，历史行不膨胀
 
 
 # ---------------------------------------------------------------------------

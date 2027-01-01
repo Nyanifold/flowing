@@ -164,8 +164,8 @@ async def _resolve_agent(runtime: Runtime, agent_id: str | None) -> Agent | None
     if found is not None:
         return found
     pool_roots = [
-        aid for aid, meta in runtime._agent_pool.items()
-        if meta.get("parent_agent_id") == runtime.node_id and aid not in runtime._nodes
+        aid for aid, entry in runtime._agent_pool.items()
+        if entry.parent_agent_id == runtime.node_id and aid not in runtime._nodes
     ]
     if len(pool_roots) == 1:
         return await runtime.get_agent(pool_roots[0])

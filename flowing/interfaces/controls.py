@@ -172,7 +172,7 @@ def _summary_message_content_text(message: Message) -> str:
     return " | ".join(parts)
 
 
-def _agent_record_lines(
+async def _agent_record_lines(
     runtime: Runtime,
     separator: str = "  ",
     *,
@@ -183,7 +183,7 @@ def _agent_record_lines(
     制表符模式按终端显示宽度填充并对齐各列；``include_header`` 仅用于
     启动时的表格输出。
     """
-    records = _list_agent_records(runtime)
+    records = await _list_agent_records(runtime)
     lines: list[str] = []
     if separator == "\t":
         from prompt_toolkit.utils import get_cwidth
@@ -232,7 +232,7 @@ async def slash_lines(cmd: str, arg: str, agent: Agent | None,
     if name == "help":
         return list(HELP_LINES)
     if name == "agents":
-        lines = _agent_record_lines(runtime)
+        lines = await _agent_record_lines(runtime)
         if not lines:
             return ["(no agent records)"]
         return lines

@@ -33,7 +33,7 @@
 
 ```python
 # main.py
-runtime.install(SkillPlugin())   # 须在首个 mount 之前（迟装对已建 Agent 无效）
+runtime.install(SkillPlugin())   # 须在 Runtime 启动（或首个 mount）之前调用
 ```
 
 ```yaml

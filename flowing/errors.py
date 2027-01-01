@@ -2156,68 +2156,121 @@ class FormatVersionError(FlowingError):
         :class:`flowing.errors.CorruptionError`
     """
 
-    path: Path
-    """版本不受支持的持久化文件路径。"""
+    path: Path | str
+    """版本不受支持的持久化文件路径或存储标识。"""
     found: int
-    """文件首行声明的格式版本号。"""
+    """文件首行或存储声明的格式版本号。"""
     supported: int
-    """框架当前支持的格式版本号（``FORMAT_VERSION``）。"""
+    """框架当前支持的格式版本号。"""
 
-    def __init__(self, path: Path, found: int, supported: int) -> None:
+    def __init__(
+        self,
+        path: Path | str,
+        found: int,
+        supported: int,
+        *,
+        detail: str | None = None,
+    ) -> None:
         """构造异常实例。
 
-        :param path: 版本不受支持的持久化文件路径；与 ``path`` 字段一致。
-        :param found: 文件声明的格式版本号；与 ``found`` 字段一致。
+        :param path: 版本不受支持的持久化文件路径或存储标识；与 ``path`` 字段一致。
+        :param found: 文件首行或存储声明的格式版本号；与 ``found`` 字段一致。
         :param supported: 框架当前支持的格式版本号；与 ``supported`` 字段一致。
+        :param detail: 可选补充说明（例如旧目录布局探测提示）。
         """
-        # 消息为自然语言关键提示，结构化字段为权威
-        super().__init__(
+        msg = (
             f"Unsupported format version {found} in {path} "
-            f"(this framework supports up to {supported})"
+            f"(this framework supports version {supported})"
         )
+        if detail:
+            msg = f"{msg}: {detail}"
+        super().__init__(msg)
         self.path = path
         self.found = found
         self.supported = supported
 
 
 class CorruptionError(FlowingError):
-    """jsonl 持久化文件中间行损坏时抛出。
+    """持久化存储数据损坏或不变量被破坏时抛出。
 
     .. rubric:: 功能介绍
 
-    ``RecordStore.replay`` 按行解析时发现中间行（非撕裂末行）JSON 损坏即
-    抛出。撕裂末行（崩溃半截写产物，无换行结尾）是合法容忍路径，截断丢弃、
-    不抛本异常；中间行损坏意味着已提交数据受损，属事故而非正常窗口——“中间行
-    损坏报警不容忍”是持久化层的既定约定。
+    读取持久化存储时发现中间行 JSON 损坏、记录结构非法、重复消息 ID、缺失亲代节点、
+    消息树成环或悬空 ``current_head_id`` 等数据事故时抛出。撕裂末行（崩溃半截写
+    产物，无换行结尾）是合法容忍路径，截断丢弃、不抛本异常；已提交数据损坏则必须
+    响亮失败。
 
     .. rubric:: 行为要点
 
-    - 字段 ``path`` （损坏行所在文件路径）与 ``lineno`` （损坏行的 1 基行号）。
-    - 数据事故：调用方不捕获（需人工介入）；抛出前框架记录 ``path:lineno``
-      的错误日志。
-    - 与 ``FormatVersionError`` （版本问题）精确区分。
+    - 字段 ``path`` （损坏位置路径或存储标识）与 ``lineno`` （1 基行号，非行级错误为 ``0``）。
+    - 数据事故：调用方不捕获（需人工介入）；抛出前框架记录错误日志。
+    - 与 ``FormatVersionError`` （版本问题）、``StorageMissingError`` （存储缺失）精确区分。
 
     .. seealso::
 
         :mod:`flowing.persistence`
         :class:`flowing.errors.FormatVersionError`
+        :class:`flowing.errors.StorageMissingError`
     """
 
-    path: Path
-    """损坏行所在的持久化文件路径。"""
+    path: Path | str
+    """损坏行所在的持久化文件路径或存储标识。"""
     lineno: int
-    """损坏行的 1 基行号。"""
+    """损坏行的 1 基行号（树结构/数据库级损坏时为 ``0``）。"""
 
-    def __init__(self, path: Path, lineno: int) -> None:
+    def __init__(
+        self,
+        path: Path | str,
+        lineno: int = 0,
+        *,
+        detail: str | None = None,
+    ) -> None:
         """构造异常实例。
 
-        :param path: 损坏行所在的持久化文件路径；与 ``path`` 字段一致。
-        :param lineno: 损坏行的 1 基行号；与 ``lineno`` 字段一致。
+        :param path: 损坏位置路径或存储标识；与 ``path`` 字段一致。
+        :param lineno: 损坏行的 1 基行号（默认 ``0``）。
+        :param detail: 可选损坏原因说明。
         """
-        # 消息为自然语言关键提示，结构化字段为权威
-        super().__init__(f"Corrupted record line at {path}:{lineno}")
+        base = (
+            f"Corrupted record line at {path}:{lineno}"
+            if lineno > 0
+            else f"Corrupted persistence state at {path}"
+        )
+        if detail:
+            base = f"{base}: {detail}"
+        super().__init__(base)
         self.path = path
         self.lineno = lineno
+
+
+class BackendNotFoundError(FlowingError):
+    """请求的持久化后端未在 ``BackendRegistry`` 中注册时抛出。"""
+
+    backend_name: str
+
+    def __init__(self, backend_name: str) -> None:
+        super().__init__(f"Persistence backend not registered: {backend_name!r}")
+        self.backend_name = backend_name
+
+
+class PersistencePolicyError(FlowingError):
+    """持久化策略非法或与既有绑定冲突时抛出。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class StorageMissingError(FlowingError):
+    """恢复已发布持久会话时底层存储载体或初始化标记缺失时抛出。"""
+
+    source: Path | str
+
+    def __init__(self, source: Path | str, detail: str | None = None) -> None:
+        msg = f"Persistence storage missing: {source}"
+        if detail:
+            msg = f"{msg} ({detail})"
+        super().__init__(msg)
+        self.source = source
 
 
 # ---------------------------------------------------------------------------

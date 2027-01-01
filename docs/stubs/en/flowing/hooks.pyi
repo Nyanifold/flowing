@@ -234,8 +234,8 @@ that watcher chain and is logged without affecting the completed assignment.
 
 Errors are exceptions, not generic events: there is no catch-all ``on_error``
 hook. The sole decision hook for an error is ``on_provider_error``; background
-errors can be observed through :mod:`flowing._unstable.logging`, which writes
-``logging.jsonl``.
+errors can be observed through :mod:`flowing.plugins.logging`, which forwards
+structured records to its configured ``LogSink``.
 
 .. seealso:: :class:`flowing.agent.Agent`, :class:`flowing.agent.TurnContext`,
    :class:`flowing.errors.Intercepted`, :class:`flowing.errors.UnknownHookPointError`,

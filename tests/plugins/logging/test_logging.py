@@ -1,4 +1,4 @@
-"""``_unstable.logging`` 测试：测试清单 T127–T134。
+"""``flowing.plugins.logging`` 测试：测试清单 T127–T134。
 
 全部真 Runtime（``make_runtime``）+ FakeProvider 脚本回放驱动——
 ``LoggingPlugin.install`` 依赖 ``runtime.get_plugin`` 探测面，故不用
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from flowing._unstable.logging import (
+from flowing.plugins.logging import (
     LoggingPlugin,
     logging_plugin_key,
 )
@@ -432,3 +432,14 @@ async def test_t134_recover_reattach_idempotent(tmp_path):
             assert counts[name] == 1, (name, counts)
     finally:
         await rt2.shutdown()
+
+
+def test_unstable_logging_reexport_deprecated():
+    import importlib
+    import sys
+
+    sys.modules.pop("flowing._unstable.logging", None)
+    with pytest.warns(DeprecationWarning, match="flowing.plugins.logging"):
+        mod = importlib.import_module("flowing._unstable.logging")
+    assert mod.LoggingPlugin is LoggingPlugin
+    assert mod.logging_plugin_key == logging_plugin_key

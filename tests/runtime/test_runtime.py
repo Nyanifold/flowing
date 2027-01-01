@@ -151,8 +151,9 @@ class HookLogAgent(Agent):
 # ---------------------------------------------------------------------------
 
 
-async def test_t93_launch_and_early_resolve(tmp_path):
+async def test_t93_launch_and_early_resolve(tmp_path, monkeypatch):
     """T93：合法 main.py 子项目 launch 返回 Runtime；resolve 在 Runtime() 前可用。"""
+    monkeypatch.chdir(tmp_path)
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "main.py").write_text(textwrap.dedent("""\
@@ -171,8 +172,9 @@ async def test_t93_launch_and_early_resolve(tmp_path):
     await runtime.shutdown()
 
 
-async def test_t94_concurrent_launches_isolated(tmp_path):
+async def test_t94_concurrent_launches_isolated(tmp_path, monkeypatch):
     """T94：两个并发 Task 各自 launch 不同子项目，project_root 互不串扰。"""
+    monkeypatch.chdir(tmp_path)
     projects = []
     for i in (1, 2):
         proj = tmp_path / f"proj{i}"
@@ -332,37 +334,40 @@ async def test_t102b_provide_inject_injection_key(tmp_path):
 
 
 async def test_t103_global_state(tmp_path):
-    """T103：全局状态写透 + 进程重启重放；开启即 replay（D13）；幂等同视图；
-    default 袋（runtime.state）。"""
+    """T103：全局状态写透 + 进程重启重放；async register_state；幂等同视图；
+    后端冲突报错；default 袋（runtime.state）；Plugin.start() 中开启命名空间。"""
+    from flowing.errors import PersistencePolicyError
+
     persist = tmp_path / "persist"
     runtime = make_runtime(tmp_path, persist=False, persist_dir=persist)
-    runtime.register_state("x")   # 创建即 replay（开空间即恢复）
+    await runtime.register_state("x")
     runtime.states["x"].k = 1
-    # 幂等：同命名空间重复开启返回同一视图（无定义可比——defaults 已消除）
-    assert runtime.register_state("x") is runtime.states["x"]
+    assert await runtime.register_state("x") is runtime.states["x"]
     await runtime.shutdown()
-    # 进程重启（新 Runtime 同 persist_dir）：开启即 replay，持久值立即可见
+    # 进程重启（新 Runtime 同 persist_dir）：开启即恢复，持久值立即可见
     runtime2 = make_runtime(tmp_path, persist=False, persist_dir=persist)
-    runtime2.register_state("x")
+    await runtime2.register_state("x")
     assert runtime2.states["x"].k == 1
-    # Mapping 语义（S13）：["ns"] / in / .get()
     assert "x" in runtime2.states
     assert "nope" not in runtime2.states
     assert runtime2.states.get("nope") is None
-    # backend 校验（D3 同签名）
-    with pytest.raises(ValueError):
-        runtime2.register_state("y", backend="memory")
-    await runtime2.shutdown()
-    # default 袋（D13）：runtime.state = states["default"]，与 agent.state 对称
+    # 同名已打开命名空间传不同 backend → PersistencePolicyError；注册不同袋选 memory 合法
+    with pytest.raises(PersistencePolicyError):
+        await runtime2.register_state("x", backend="memory")
+    mem_bag = await runtime2.register_state("y", backend="memory")
+    mem_bag.v = 2
+    assert runtime2.states["y"].v == 2
     assert runtime2.state is runtime2.states["default"]
-    # install 中开启命名空间 → 创建即 replay（持久值立即可见）
+    await runtime2.shutdown()
+    # Plugin.start() 中开启命名空间 → 合法且无自等待死锁
     runtime3 = make_runtime(tmp_path / "p3")
 
-    def _install_writes(rt: Runtime) -> None:
-        rt.register_state("gw")
-        rt.states["gw"].k = 1   # 开启即 replay，写透立即可用（D5/D13）
+    async def _start_writes(rt: Runtime) -> None:
+        await rt.register_state("gw")
+        rt.states["gw"].k = 1
 
-    runtime3.install(PluginStub("gate-writer", on_install=_install_writes))
+    runtime3.install(PluginStub("gate-writer", on_start=_start_writes))
+    await runtime3.start()
     assert runtime3.states["gw"].k == 1
     await runtime3.shutdown()
 
@@ -421,7 +426,7 @@ async def test_t107_before_create_rewrites_kwargs(tmp_path):
     runtime.register_agent_type(RewriteAgent, name="rewrite-agent")
     agent = await runtime.create_agent("rewrite-agent", order_id="orig")
     assert agent.order_id == "rewritten"
-    assert runtime._agent_pool[agent.node_id]["args"]["order_id"] == "rewritten"
+    assert runtime._agent_pool[agent.node_id].args["order_id"] == "rewritten"
     await runtime.shutdown()
 
 
@@ -473,8 +478,10 @@ async def test_auto_node_id_retries_on_registry_collision(tmp_path, monkeypatch)
     """自动 node_id 撞注册表（池/活体表在册但默认目录不存在的节点，如显式
     session_dir 外挂）→ 重生成而非覆盖注册表条目。"""
     runtime = make_runtime(tmp_path)
+    from flowing import AgentConfig
+
     existing = await runtime.create_agent(
-        "test-agent", session_dir=tmp_path / "external-dir")   # 目录外挂：默认路径无目录
+        "test-agent", agent_config=AgentConfig(session_dir=tmp_path / "external-dir"))
     suffix = existing.node_id.split("-", 1)[1]
     real_gen = flowing.runtime._gen_node_suffix
     pending = [suffix]
@@ -486,7 +493,7 @@ async def test_auto_node_id_retries_on_registry_collision(tmp_path, monkeypatch)
     agent = await runtime.create_agent("test-agent")
     assert agent.node_id != existing.node_id
     assert runtime._nodes[existing.node_id] is existing   # 原注册不被覆盖
-    assert runtime._agent_pool[existing.node_id]["agent_type"] == "test-agent"
+    assert runtime._agent_pool[existing.node_id].agent_type == "test-agent"
     await runtime.shutdown()
 
 

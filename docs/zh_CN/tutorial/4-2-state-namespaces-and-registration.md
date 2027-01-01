@@ -48,8 +48,8 @@ caller.state["user_prefs"] = preferences
 ### `register_state`：命名袋
 
 ```python
-agent.register_state("audit")
-runtime.register_state("app")
+await agent.register_state("audit")
+await runtime.register_state("app")
 ```
 
 命名袋与默认袋遵循相同的状态视图契约，只是把键空间分到独立命名空间中。插件
@@ -93,7 +93,7 @@ async def main() -> Runtime:
     # runtime.set_models("@/models.yaml")
     runtime.set_model_tags("@/model-tags.yaml")
 
-    app_state = runtime.register_state("app")
+    app_state = await runtime.register_state("app")
     app_state["boots"] = app_state.get("boots", 0) + 1
 
     await runtime.mount("@/root.fya", agent_id="agent-main")

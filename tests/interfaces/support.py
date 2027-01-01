@@ -41,12 +41,29 @@ def drive_input(monkeypatch, lines: list[str]) -> None:
 
 
 def read_tree_records(persist_dir: Path, agent_id: str) -> list[dict]:
-    """读 session 目录 tree.jsonl 的全部完整行（测试断言用）。"""
+    """读 session 目录 tree.jsonl 的全部已提交操作记录（将 v2 commit 展平为统一记录形态供断言）。"""
     path = Path(persist_dir) / agent_id / "tree.jsonl"
     if not path.exists():
         return []
-    return [json.loads(seg) for seg in path.read_text(encoding="utf-8").splitlines()
-            if seg.strip()]
+    out: list[dict] = []
+    for seg in path.read_text(encoding="utf-8").splitlines():
+        if not seg.strip():
+            continue
+        rec = json.loads(seg)
+        if rec.get("type") == "commit":
+            for op in rec.get("ops", []):
+                kind = op.get("op")
+                if kind == "append":
+                    out.append(op["message"])
+                elif kind == "tombstone":
+                    out.append({"type": "tombstone", "id": op["msg_id"]})
+                elif kind == "move":
+                    out.append({"type": "move", "id": op["msg_id"], "parent_id": op["parent_id"]})
+                elif kind == "update":
+                    out.append({"type": "update", "id": op["msg_id"], "content": op["content"]})
+        else:
+            out.append(rec)
+    return out
 
 
 def spy_launch(monkeypatch, mod) -> dict:

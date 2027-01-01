@@ -13,8 +13,8 @@ policies. Its package has three layers:
   ``paths``, ``provide``, and ``compiler``. This module re-exports the
   symbols from these modules that are intended for routine application use.
 - **Built-in extensions:** ``flowing.plugins`` provides ``skills``, ``comm``,
-  ``cron``, ``workflow``, and ``clipboard``. They ship with the package and
-  are enabled explicitly with ``runtime.install(...)``.
+  ``peers``, ``cron``, ``workflow``, ``clipboard``, and ``logging``. They ship
+  with the package and are enabled explicitly with ``runtime.install(...)``.
 - **Application layer:** ``flowing.composables`` provides functional
   ``use_xxx(agent)`` helpers.
 

@@ -61,25 +61,27 @@ async def test_t35_register_state_space(runtime, provider, tmp_path):
     校验（保留名/路径分隔符/backend）、幂等、即时恢复、destroy 关闭。"""
     agent = await runtime.create_agent(SimpleAgent)
 
-    bag = agent.register_state("stats")
-    assert bag is agent.register_state("stats")   # 幂等：同 name → 同视图
+    bag = await agent.register_state("stats")
+    assert bag is await agent.register_state("stats")   # 幂等：同 name → 同视图
     bag["hits"] = 3
-    await bag._store.drain()
+    await bag._flush()
     assert (agent._session_dir / "stats.jsonl").exists()
 
-    # 校验：保留名 / 路径分隔符 / backend
+    # 校验：保留名 / 路径分隔符 / 冲突 backend
+    from flowing.errors import PersistencePolicyError
+
     for bad in ("state", "core", "tree", "meta", "", "a/b", ".."):
         with pytest.raises(ValueError):
-            agent.register_state(bad)
-    with pytest.raises(ValueError):
-        agent.register_state("stats", backend="memory")
+            await agent.register_state(bad)
+    with pytest.raises(PersistencePolicyError):
+        await agent.register_state("stats", backend="memory")
 
     # 即时恢复：新实例同 session 目录 register_state("stats") 读见持久值
     session_dir = agent._session_dir
     await agent.destroy()
     agent2 = await runtime.create_agent(SimpleAgent, session_dir=session_dir)
-    bag2 = agent2.register_state("stats")
-    assert bag2["hits"] == 3   # 开空间即恢复（创建即 replay）
+    bag2 = await agent2.register_state("stats")
+    assert bag2["hits"] == 3   # 开空间即恢复
     await agent2.destroy()
 
 
@@ -108,17 +110,18 @@ async def test_t36_state_writethrough_and_recover(runtime, provider, fixtures_di
     assert agent.state.tracker_count == 1   # after_turn 钩子写透
 
     # 落盘格式对照 state-ok.jsonl 的 op 行形态（{"op","key","value"}）
-    await agent._state_bag._store.drain()
+    await agent._state_bag._flush()
     lines = (agent._session_dir / "state.jsonl").read_text().splitlines()
     rows = [json.loads(line) for line in lines if line.strip()]
     data_rows = [r for r in rows if r.get("type") != "meta"]
     assert data_rows[-1] == {"op": "set", "key": "tracker_count", "value": 1}
 
-    # 崩溃模拟：destroy（排空屏障关库）后新实例同 session 目录 _restore
+    # 崩溃模拟：destroy（排空屏障关库）后新实例按真 recover 顺序先 _restore 再 setup
     session_dir = agent._session_dir
     await agent.destroy()
-    recovered = await runtime.create_agent(TrackerAgent, session_dir=session_dir)
+    recovered = await runtime.create_agent(SimpleAgent, session_dir=session_dir)
     await recovered._restore()
+    recovered.state.register("tracker_count", 0)
     assert recovered.state.tracker_count == 1   # 落盘值覆盖 default
 
     # watch 不察觉 state（决策 5）：状态写透不触发 watcher 通道

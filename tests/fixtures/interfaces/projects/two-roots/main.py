@@ -108,6 +108,7 @@ async def main(persist: str | None = None, scenario: str = "ok") -> Runtime:
     runtime.register_agent_type(RootAgent, name="root")
     if scenario == "tool":
         runtime.register_tool(Echo())
+    await runtime.start()
     if not runtime._agent_pool:
         # 项目策略：仅全新项目建双根；重启时不重复建（池回退交由 repl 处理）
         await runtime.create_agent("root", agent_id="root-a", scenario=scenario)
